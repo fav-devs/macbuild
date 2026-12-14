@@ -703,8 +703,9 @@ function renderPhases(box, build, groups) {
 }
 
 async function projectsPage() {
-  const { projects, builds } = await get('/api/state');
-  app.innerHTML = `${mobileTop()}${header('Projects', '', `<a class="btn primary" href="#/new">${icon('plus')}New build</a>`)}
+  let drawn = '';
+  const draw = ({ projects, builds }) => {
+    const html = `${mobileTop()}${header('Projects', '', `<a class="btn primary" href="#/new">${icon('plus')}New build</a>`)}
     <div class="pgrid">${projects.map((project) => {
       const mine = builds.filter((build) => build.project === project.name);
       const last = mine[0]; const release = mine.find((build) => build.app)?.app;
@@ -715,10 +716,16 @@ async function projectsPage() {
       </a>`;
     }).join('')}
     <div class="card pcard add">${icon('plus')}<b>Add a project</b><p><code>macbuild add &lt;name&gt; &lt;path&gt;</code> or <code>macbuild scan</code></p></div></div>`;
+    if (html !== drawn) app.innerHTML = drawn = html;
+  };
+  // Draw from what the Mac last read, then again once git has looked at every working copy.
+  draw(await get('/api/state?cached'));
+  const { token } = routing;
+  get('/api/state').then((state) => { if (token === routing.token) draw(state); }).catch(() => {});
 }
 
 async function pickPage() {
-  const { projects, builds } = await get('/api/state');
+  const { projects, builds } = await get('/api/state?cached'); // only names and repositories: no need to wait for git
   if (projects.length === 1) { location.replace(`#/p/${projects[0].name}/new`); return; }
   app.innerHTML = `<nav class="crumbs"><a href="#/">Builds</a><span class="slash">/</span><span>New build</span></nav>
     ${header('New build')}

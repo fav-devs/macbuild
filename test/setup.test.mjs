@@ -1,6 +1,7 @@
 // First-time setup (lib/setup.mjs): finding apps, the agent's answers and what macbuild does with them, the terminal UI
 // driven through a pseudo-terminal, and the dashboard's #/setup endpoints. The agent is ui/demo/fake-agent.mjs, run as
 // `claude` or `codex`, so nothing here needs an account or the network.
+import { gunzipSync } from 'node:zlib';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
@@ -357,6 +358,61 @@ test('the dashboard serves the same steps at /api/setup/flow, and opens Terminal
     const known = await request(port, '/api/setup/terminal', { method: 'POST', body: { id: 'tool:cocoapods' } });
     assert.equal(known.json.line, `cd ${dir} && brew install cocoapods`);
     assert.equal((await request(port, '/api/setup')).json.flow.step, 'tools');
+  } finally { server.kill(); }
+});
+
+test('the dashboard compresses what it sends, answers 304 for unchanged files and keeps its builds on this Mac', { skip: !existsSync(join(ROOT, 'ui/node_modules')) && 'needs npm ci --prefix ui' }, async () => {
+  const { dir, env } = home();
+  const port = 30000 + Math.floor(Math.random() * 9000);
+  const local = join(dir, 'local.txt');
+  writeFileSync(join(dir, 'bin/macbuild'), `#!/bin/sh\n[ "$1" = doctor ] && { printf '%s' "$MACBUILD_LOCAL" > '${local}'; echo '${JSON.stringify(DOCTOR)}'; }\nexit 0\n`, { mode: 0o755 });
+  const server = spawn(process.execPath, [join(ROOT, 'ui/server.mjs')], { env: { ...env, MACBUILD_LOCAL: '', MACBUILD_UI_PORT: String(port), MACBUILD_BIN: join(dir, 'bin/macbuild'), MACBUILD_TAILSCALE: '', MACBUILD_DATA: join(dir, 'builds'), MACBUILD_NO_TERMINAL: '1' }, stdio: 'ignore' });
+  // node:http leaves the body compressed and sends only the headers given here.
+  const get = (path, headers = {}) => new Promise((resolve, reject) => {
+    httpRequest({ host: '127.0.0.1', port, path, headers }, (res) => {
+      const chunks = []; res.on('data', (chunk) => chunks.push(chunk)); res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+    }).on('error', reject).end();
+  });
+  try {
+    let page;
+    for (let n = 0; n < 100 && !page; n += 1) { page = await get('/app.js', { 'accept-encoding': 'gzip' }).catch(() => null); if (!page) await new Promise((done) => { setTimeout(done, 100); }); }
+    const source = readFileSync(join(ROOT, 'ui/public/app.js'));
+    assert.equal(page.headers['content-encoding'], 'gzip');
+    assert.deepEqual(gunzipSync(page.body), source);
+    const plain = await get('/app.js');
+    assert.equal(plain.headers['content-encoding'], undefined);
+    assert.deepEqual(plain.body, source);
+    const again = await get('/app.js', { 'if-none-match': page.headers.etag });
+    assert.equal(again.status, 304);
+    assert.equal(again.body.length, 0);
+    assert.equal((await get('/api/setup')).status, 200);
+    assert.equal(readFileSync(local, 'utf8'), '1');
+  } finally { server.kill(); }
+});
+
+test('the dashboard reads each project from git, and answers ?cached with what it last read', { skip: !existsSync(join(ROOT, 'ui/node_modules')) && 'needs npm ci --prefix ui' }, async () => {
+  const { dir, env } = home();
+  const port = 30000 + Math.floor(Math.random() * 9000);
+  // Two projects in one repository, as an app and its native folder are.
+  const repo = join(dir, 'code/notes');
+  const gitIn = (...args) => execFileSync('git', ['-C', repo, '-c', 'user.email=t@example.com', '-c', 'user.name=t', ...args], { env });
+  mkdirSync(join(repo, 'ios'), { recursive: true });
+  gitIn('init', '-q', '-b', 'main'); gitIn('add', 'package.json'); gitIn('commit', '-q', '-m', 'first');
+  const list = join(dir, 'projects.conf');
+  writeFileSync(list, `notes|${repo}\nnative|${join(repo, 'ios')}\n`);
+  writeFileSync(join(dir, 'bin/macbuild'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const server = spawn(process.execPath, [join(ROOT, 'ui/server.mjs')], { env: { ...env, MACBUILD_UI_PORT: String(port), MACBUILD_BIN: join(dir, 'bin/macbuild'), MACBUILD_PROJECTS: list, MACBUILD_TAILSCALE: '', MACBUILD_DATA: join(dir, 'builds'), MACBUILD_DEV_SCAN: '0' }, stdio: 'ignore' });
+  try {
+    let state;
+    for (let n = 0; n < 100 && !state; n += 1) { state = await request(port, '/api/state').catch(() => null); if (!state) await new Promise((done) => { setTimeout(done, 100); }); }
+    const facts = ({ json: { projects } }) => projects.map(({ name, branch, subject, dirty }) => ({ name, branch, subject, dirty }));
+    const before = facts(state);
+    assert.deepEqual(before.map(({ name, branch, subject }) => ({ name, branch, subject })), [{ name: 'notes', branch: 'main', subject: 'first' }, { name: 'native', branch: 'main', subject: 'first' }]);
+    assert.equal(before[0].dirty, before[1].dirty);
+    writeFileSync(join(repo, 'new.txt'), 'x');
+    assert.deepEqual(facts(await request(port, '/api/state?cached')), before);
+    const after = facts(await request(port, '/api/state'));
+    assert.deepEqual(after.map((item) => item.dirty), before.map((item) => item.dirty + 1));
   } finally { server.kill(); }
 });
 

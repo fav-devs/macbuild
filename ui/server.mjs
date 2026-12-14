@@ -8,6 +8,7 @@ import { cpus, homedir, hostname, loadavg, tmpdir, totalmem, uptime } from 'node
 import { dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { gzipSync } from 'node:zlib';
 import QRCode from 'qrcode';
 import webpush from 'web-push';
 import { diagnose } from '../lib/diagnose.mjs';
@@ -25,6 +26,9 @@ import { addMetroHook } from '../lib/metro-hook.mjs';
 import { parsePhaseTimes } from '../lib/phases.mjs';
 
 const run = promisify(execFile);
+// The dashboard builds on this Mac. Without this, the `macbuild` it runs would follow a saved remote
+// (~/.config/macbuild/remotes.json) to another one.
+process.env.MACBUILD_LOCAL = '1';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '..');
 const DATA = process.env.MACBUILD_DATA ?? join(homedir(), '.local/share/macbuild/builds');
@@ -80,12 +84,29 @@ const projects = () => (existsSync(PROJECTS) ? readFileSync(PROJECTS, 'utf8') : 
 async function git(dir, ...args) {
   try { return (await run('git', ['-C', dir, ...args])).stdout.trim(); } catch { return ''; }
 }
-async function describe(project) {
-  const [branch, commit, subject, dirty, top] = await Promise.all([
-    git(project.dir, 'branch', '--show-current'), git(project.dir, 'rev-parse', '--short', 'HEAD'),
-    git(project.dir, 'log', '-1', '--format=%s'), git(project.dir, 'status', '--porcelain'), git(project.dir, 'rev-parse', '--show-toplevel')]);
+// What git says about each project. `status` is the slow part, so the last answer is kept for pages that want to
+// draw at once, and projects that share a repository share one read of it.
+const gitSeen = new Map();
+const repoReads = new Map();
+async function readRepo(top) {
+  const [branch, head, dirty, repo] = await Promise.all([
+    git(top, 'branch', '--show-current'), git(top, 'log', '-1', '--format=%h%x1f%s'),
+    // Without optional locks, looking never gets in the way of a commit running in that repository.
+    git(top, '--no-optional-locks', 'status', '--porcelain'), slug(top)]);
+  const [commit = '', subject = ''] = head.split('\x1f');
+  return { branch, commit, subject, dirty: dirty ? dirty.split('\n').length : 0, repo };
+}
+async function gitFacts(dir) {
+  const top = await git(dir, 'rev-parse', '--show-toplevel');
+  if (!top) return { branch: '', commit: '', subject: '', dirty: 0, repo: '' };
+  if (!repoReads.has(top)) repoReads.set(top, readRepo(top).finally(() => repoReads.delete(top)));
+  const facts = await repoReads.get(top);
+  gitSeen.set(dir, facts);
+  return facts;
+}
+async function describe(project, { cached = false } = {}) {
   return {
-    name: project.name, branch, commit, subject, dirty: dirty ? dirty.split('\n').length : 0, repo: top ? await slug(top) : '',
+    name: project.name, ...((cached && gitSeen.get(project.dir)) || await gitFacts(project.dir)),
     icon: Boolean(iconPath(project)), lastBuild: allBuilds().find((build) => build.project === project.name) ?? null,
   };
 }
@@ -532,8 +553,8 @@ async function agentLoaded(label) {
   try { await run('launchctl', ['print', `gui/${uid}/${label}`], { timeout: 4000 }); return true; } catch { return false; }
 }
 let doctorCache = { at: 0, data: null };
-async function doctorReport(fresh = false) {
-  if (!fresh && Date.now() - doctorCache.at < 15000 && doctorCache.data) return doctorCache.data;
+let doctorRun = null;
+async function runDoctor() {
   try {
     const { stdout } = await run(BIN, ['doctor', '--json'], { timeout: 25000, maxBuffer: 1 << 20 });
     const line = stdout.trim().split('\n').filter(Boolean).at(-1);
@@ -542,6 +563,13 @@ async function doctorReport(fresh = false) {
     doctorCache = { at: Date.now(), data: { ok: false, items: [], error: (error.stderr?.toString() || error.message).split('\n')[0] } };
   }
   return doctorCache.data;
+}
+// `macbuild doctor` takes seconds. Pages pass `stale` to get the last report at once while a new one runs.
+function doctorReport(fresh = false, stale = false) {
+  if (!fresh && doctorCache.data && Date.now() - doctorCache.at < 15000) return doctorCache.data;
+  if (fresh) return runDoctor();
+  doctorRun ??= runDoctor().finally(() => { doctorRun = null; });
+  return stale && doctorCache.data ? doctorCache.data : doctorRun;
 }
 const slimBuild = (build) => (build ? { id: build.id, project: build.project, profile: build.profile, status: build.status, subject: build.commit?.subject ?? '' } : null);
 // The guided setup at #/setup (lib/setup.mjs). MACBUILD_SETUP_TEMP means `macbuild setup --web` started this server
@@ -576,7 +604,7 @@ async function setupTerminal(req, res) {
 }
 async function setupView() {
   const cfg = config();
-  const doctor = await doctorReport();
+  const doctor = await doctorReport(false, true);
   const barOn = await agentLoaded('local.macbuild.menubar');
   const flow = setupFlow.load();
   return {
@@ -1112,7 +1140,24 @@ const who = (req) => {
   return name || login ? { name: String(name || login).slice(0, 80), login: String(login ?? '').slice(0, 120) } : null;
 };
 
-const json = (res, status, body) => { res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(body)); };
+const acceptsGzip = (req) => /\bgzip\b/.test(req.headers['accept-encoding'] ?? '');
+// The build list is hundreds of kilobytes and polled while a build runs; gzip makes it several times smaller.
+const sendText = (res, status, headers, data) => {
+  const zip = data.length > 1024 && acceptsGzip(res.req);
+  res.writeHead(status, { ...headers, vary: 'accept-encoding', ...(zip ? { 'content-encoding': 'gzip' } : {}) });
+  res.end(zip ? gzipSync(data) : data);
+};
+const json = (res, status, body) => sendText(res, status, { 'content-type': 'application/json', 'cache-control': 'no-store' }, Buffer.from(JSON.stringify(body)));
+// The page's own files: an unchanged one is answered with 304, so a phone doesn't download it again.
+function sendFile(res, file, cacheControl) {
+  const { size, mtimeMs } = statSync(file);
+  const etag = `W/"${size}-${Math.round(mtimeMs)}"`;
+  const headers = { 'content-type': TYPES[extname(file)] ?? 'application/octet-stream', 'cache-control': cacheControl, etag };
+  if (res.req.headers['if-none-match'] === etag) { res.writeHead(304, headers); return res.end(); }
+  if (/^(text|application\/(json|manifest))|svg/.test(headers['content-type'])) return sendText(res, 200, headers, readFileSync(file));
+  res.writeHead(200, headers);
+  createReadStream(file).pipe(res);
+}
 const xml = (text) => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const origin = (req) => UI_URL || `https://${req.headers['x-forwarded-host'] ?? req.headers.host}`;
 const manifest = (build, url) => `<?xml version="1.0" encoding="UTF-8"?>
@@ -1329,7 +1374,9 @@ async function api(req, res, url) {
   if (url.pathname === '/api/state' && req.method === 'GET') {
     const builds = reloadBuilds();
     const dev = new Map(devServers.list().map((item) => [item.project, item]));
-    return json(res, 200, { projects: (await Promise.all(projects().map(describe))).map((project) => ({ ...project, dev: dev.get(project.name) ?? null })), builds: builds.slice(0, 200).map(withEstimate) });
+    // ?cached answers from the last read of git, for a page that asks again right after.
+    const cached = url.searchParams.has('cached');
+    return json(res, 200, { projects: (await Promise.all(projects().map((project) => describe(project, { cached })))).map((project) => ({ ...project, dev: dev.get(project.name) ?? null })), builds: builds.slice(0, 200).map(withEstimate) });
   }
   // The build list alone, for the page that polls it: /api/state also runs git in every project.
   if (url.pathname === '/api/builds' && req.method === 'GET') return json(res, 200, { builds: reloadBuilds().slice(0, 200).map(withEstimate) });
@@ -1473,13 +1520,11 @@ function serve(res, pathname) {
   if (VENDOR[pathname]) {
     const file = join(HERE, 'node_modules', VENDOR[pathname]);
     if (!existsSync(file)) { res.writeHead(404); return res.end(); }
-    res.writeHead(200, { 'content-type': TYPES[extname(file)], 'cache-control': 'max-age=86400' });
-    return createReadStream(file).pipe(res);
+    return sendFile(res, file, 'max-age=86400');
   }
   const file = resolve(HERE, 'public', `.${pathname === '/' ? '/index.html' : pathname}`);
   if (!file.startsWith(join(HERE, 'public')) || !existsSync(file) || !statSync(file).isFile()) { res.writeHead(404); return res.end(); }
-  res.writeHead(200, { 'content-type': TYPES[extname(file)] ?? 'application/octet-stream', 'cache-control': 'no-cache' });
-  createReadStream(file).pipe(res);
+  sendFile(res, file, 'no-cache');
 }
 
 const handleRemote = remoteApi({ projects, profiles: easProfiles, git, run, enqueue, enqueueUpdate, jobs: reloadBuilds, read, validId, logPath, cancel, download, submit: enqueueSubmission, json, dev: devServers });
@@ -1502,6 +1547,7 @@ createServer(async (req, res) => {
   console.log(`macbuild UI on 127.0.0.1:${PORT}`);
   recoverInterrupted().catch((error) => console.error('recover', error.message)).finally(() => { prune(); next(); });
   holdTailscale().catch((error) => console.error('tailscale', error.message));
+  doctorReport(); // so the first page that needs it doesn't wait
   // Dev servers someone started in a terminal, in a project's folder: found and followed every few seconds.
   if (process.env.MACBUILD_DEV_SCAN !== '0') devServers.watch(Number(process.env.MACBUILD_DEV_SCAN_MS) || 4000);
   // ...and those whose metro.config.js has macbuild's hook connect here, for all of their terminal.
