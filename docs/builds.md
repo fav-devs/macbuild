@@ -13,13 +13,15 @@ macbuild myapp --profile simulator --install  # a simulator profile, opened in t
 macbuild myapp --submit --ref main            # production build, uploaded to TestFlight
 macbuild myapp --android --install            # Android APK, installed on the phone on adb
 macbuild myapp --android --submit --ref main  # Android App Bundle, uploaded to Google Play
-macbuild myapp --profile preview --fast       # any eas.json profile, reusing compiled output
+macbuild myapp --profile preview              # any eas.json profile, reusing compiled output
+macbuild add mynative ~/code/mynative/ios     # a native Xcode app (the folder with the .xcodeproj)
+macbuild mynative --install                   # Debug device build, installed on the paired iPhone
 ```
 
 | Option | What it does |
 |---|---|
 | `--platform ios\|android` | Which app to build. Default `ios`; `--android` is short for `--platform android`. |
-| `--profile NAME` | The `eas.json` build profile. Default `development`, or `production` with `--submit`. A profile with `ios.simulator` builds for the Simulator; on Android, `buildType` or the distribution picks an APK or an AAB. |
+| `--profile NAME` | The `eas.json` build profile, or for a native Xcode app: `development` (Debug, device), `simulator`, or `production` (Release). Default `development`, or `production` with `--submit`. A profile with `ios.simulator` builds for the Simulator; on Android, `buildType` or the distribution picks an APK or an AAB. |
 | `--ref REF` | Build a pushed branch, tag or commit in a clean checkout. Uncommitted files never go in. |
 | `--install` | Install the build: on the iPhone set in `MACBUILD_DEVICE`, in the iOS Simulator for a simulator profile, or on the Android phone connected with USB debugging. |
 | `--screenshot PATH` | With `--install` on the Simulator, save a screenshot of the app once it's open. |
@@ -27,7 +29,8 @@ macbuild myapp --profile preview --fast       # any eas.json profile, reusing co
 | `--submit` | Upload to TestFlight or Google Play after the build, with the `eas.json` submit profile named like the build profile, or `production`. `--testflight` still works. |
 | `--submit-only PATH` | Upload an existing store IPA or AAB without rebuilding. Uses configured submission credentials noninteractively. |
 | `--send` | Send the build to the device set in `MACBUILD_TAILDROP_TARGET` with Taildrop. |
-| `--fast` | Keep one work folder per app and profile and turn on Xcode's compilation cache, so later builds reuse compiled output. |
+| `--fast` | Default. Stable work path per app, platform and profile with Xcode's shared compilation cache. The workspace starts clean and is removed when the job ends; the compilation cache stays for later builds. |
+| `--no-fast` | Throwaway work directory and no Xcode compilation cache. |
 | `--output PATH` | Where the build goes. Default: your Desktop. |
 
 Completed store builds have a **Submit to TestFlight** or **Submit to Google Play** action on their dashboard build page. Confirming uploads the retained artifact without rebuilding, with a separate job for logs and status. Uploads run alongside local builds without taking the build lock; submissions use their own single-job queue. Development, internal, simulator, expired, and APK builds are not eligible. Configure submission credentials once in a terminal if the upload reports missing credentials. Stopping the local submission job does not retract an upload already scheduled with Expo.

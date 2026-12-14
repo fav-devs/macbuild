@@ -15,10 +15,15 @@ const MACBUILD = join(ROOT, 'bin/macbuild');
 // Asks one signing question the way eas does, colours included, then writes the IPA where --output says.
 const FAKE_EAS = `#!/bin/bash
 case "$1" in --version) echo "eas-cli/16.0.0"; exit 0;; whoami) echo "tester"; exit 0;; esac
-echo "$* cwd=$(pwd) env=$([ -f .env ] && echo yes || echo no) APP_VARIANT=\${APP_VARIANT:-} EAS_BUILD_PROFILE=\${EAS_BUILD_PROFILE:-}" >> "$HOME/eas-calls"
+echo "$* cwd=$(pwd) env=$([ -f .env ] && echo yes || echo no) APP_VARIANT=\${APP_VARIANT:-} EAS_BUILD_PROFILE=\${EAS_BUILD_PROFILE:-} XCODE=\${XCODE_XCCONFIG_FILE:-}" >> "$HOME/eas-calls"
 [ "$1" = update ] && { [ "\${FAKE_EAS:-}" = fail ] && { echo 'Error: OTA rejected'; exit 1; }; cat ota-source.txt > "$HOME/ota-source"; echo 'https://expo.dev/accounts/test/projects/app/updates/test-group'; exit 0; }
 [ "$1" = submit ] && { [ "\${FAKE_EAS:-}" = fail ] && exit 1; echo "Submitted your app"; exit 0; }
 out=""; while [ $# -gt 0 ]; do [ "$1" = --output ] && out=$2; shift; done
+mkdir -p "$EAS_LOCAL_BUILD_WORKINGDIR/build/node_modules"
+echo intermediate > "$EAS_LOCAL_BUILD_WORKINGDIR/build/node_modules/generated"
+printf '%s\\n' "$EAS_LOCAL_BUILD_WORKINGDIR" > "$HOME/build-workspace"
+echo '[SETUP_WORKINGDIR] Preparing'
+echo '[RUN_FASTLANE] Compiling'
 printf '\\033[32m?\\033[39m \\033[1mReuse this distribution certificate?\\033[22m (Y/n) '
 read -r reply
 [ "$reply" = y ] || { echo "no answer: $reply"; exit 1; }
@@ -240,6 +245,9 @@ test('a build answers the prompt, delivers the IPA and cleans up', () => {
   assert.equal(readFileSync(out, 'utf8'), 'IPA\n');
   assert.match(calls(), /^build --platform ios --profile development --local --output /);
   assert.match(calls(), /EAS_BUILD_PROFILE=development/);
+  assert.equal(readFileSync(join(home, 'build-workspace'), 'utf8').trim(), join(cache, 'work-myapp-ios-development'));
+  assert.match(calls(), /fast\.xcconfig/);
+  assert.equal(existsSync(join(cache, 'work-myapp-ios-development')), false);
   assert.deepEqual(readdirSync(cache).filter((file) => file.endsWith('.ipa') || file === 'build.lock'), []);
   assert.deepEqual(readdirSync(join(home, 'tmp')).filter((file) => file.startsWith('macbuild-')), []);
   assert.ok(existsSync(join(home, 'Library/Logs/myapp-ios-build-development.log')));
@@ -250,6 +258,88 @@ test('a build answers the prompt, delivers the IPA and cleans up', () => {
   assert.equal(meta.trigger, 'cli');
   assert.equal(meta.project, 'myapp');
   assert.equal(readFileSync(join(home, '.local/share/macbuild/builds', jobs[0], 'app.ipa'), 'utf8'), 'IPA\n');
+});
+
+for (const outcome of ['success', 'fail']) test(`--fast removes its workspace after ${outcome} and preserves shared caches and history`, () => {
+  const { home, app, run, cache } = sandbox();
+  run(['add', 'myapp', app]);
+  const shared = join(home, 'Library/Developer/Xcode/DerivedData/CompilationCache.noindex');
+  mkdirSync(shared, { recursive: true });
+  writeFileSync(join(shared, 'cached-result'), 'keep compiled output');
+  const workspace = join(cache, 'work-myapp-ios-development');
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(join(workspace, 'stale'), 'old workspace');
+  const out = join(home, 'out.ipa');
+  const result = run(['myapp', '--fast', '--output', out], { FAKE_EAS: outcome });
+  assert.equal(result.status, outcome === 'success' ? 0 : 1, result.stdout + result.stderr);
+  assert.equal(readFileSync(join(home, 'build-workspace'), 'utf8').trim(), workspace);
+  assert.equal(existsSync(workspace), false);
+  assert.equal(readFileSync(join(shared, 'cached-result'), 'utf8'), 'keep compiled output');
+  assert.equal(readFileSync(join(app, 'eas.json'), 'utf8'), EAS_JSON);
+  assert.ok(existsSync(join(home, '.config/macbuild/projects.conf')));
+  const builds = join(home, '.local/share/macbuild/builds');
+  const job = join(builds, readdirSync(builds)[0]);
+  assert.equal(JSON.parse(readFileSync(join(job, 'meta.json'), 'utf8')).status, outcome === 'success' ? 'success' : 'failed');
+  assert.match(readFileSync(join(job, 'build.log'), 'utf8'), /Reuse this distribution certificate/);
+  if (outcome === 'success') {
+    assert.equal(readFileSync(out, 'utf8'), 'IPA\n');
+    assert.equal(readFileSync(join(job, 'app.ipa'), 'utf8'), 'IPA\n');
+  }
+});
+
+test('--no-fast uses a throwaway workspace without the compilation cache', () => {
+  const { home, app, run, calls, cache } = sandbox();
+  run(['add', 'myapp', app]);
+  const out = join(home, 'out.ipa');
+  const result = run(['myapp', '--no-fast', '--output', out]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const workspace = readFileSync(join(home, 'build-workspace'), 'utf8').trim();
+  assert.match(workspace, /macbuild-work\./);
+  assert.doesNotMatch(workspace, /work-myapp-ios-development/);
+  assert.equal(existsSync(workspace), false);
+  assert.doesNotMatch(calls(), /fast\.xcconfig/);
+  assert.deepEqual(readdirSync(join(home, 'tmp')).filter((file) => file.startsWith('macbuild-')), []);
+  assert.equal(existsSync(join(cache, 'work-myapp-ios-development')), false);
+});
+
+test('--fast cleans up on cancellation without losing the job log', async () => {
+  const { home, app, run, env, cache } = sandbox();
+  run(['add', 'myapp', app]);
+  const child = spawn(MACBUILD, ['myapp', '--fast', '--output', join(home, 'out.ipa')], { env: { ...env, FAKE_EAS: 'edit' }, stdio: 'ignore' });
+  const finished = new Promise((resolve) => child.on('close', (status, signal) => resolve({ status, signal })));
+  try {
+    const deadline = Date.now() + 20000;
+    while (!existsSync(join(home, 'build-ready')) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.ok(existsSync(join(home, 'build-ready')), 'fake build reached its workspace');
+    assert.ok(existsSync(join(cache, 'work-myapp-ios-development/build/node_modules/generated')));
+    child.kill('SIGTERM');
+    const result = await finished;
+    assert.equal(result.status, 143);
+    assert.equal(existsSync(join(cache, 'work-myapp-ios-development')), false);
+    const builds = join(home, '.local/share/macbuild/builds');
+    const job = join(builds, readdirSync(builds)[0]);
+    assert.equal(JSON.parse(readFileSync(join(job, 'meta.json'), 'utf8')).status, 'cancelled');
+    assert.ok(existsSync(join(job, 'build.log')));
+    assert.equal(existsSync(join(cache, 'build.lock')), false);
+  } finally {
+    writeFileSync(join(home, 'build-release'), 'release');
+    child.kill('SIGTERM');
+    await finished;
+  }
+});
+
+test('the build log stamps each EAS phase and writes a duration summary', () => {
+  const { home, app, run } = sandbox();
+  run(['add', 'myapp', app]);
+  const result = run(['myapp', '--output', join(home, 'out.ipa')]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const builds = join(home, '.local/share/macbuild/builds');
+  const log = readFileSync(join(builds, readdirSync(builds)[0], 'build.log'), 'utf8');
+  assert.match(log, /\[SETUP_WORKINGDIR\] \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+  assert.match(log, /\[RUN_FASTLANE\] \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+  assert.match(log, /macbuild: phase times/);
+  assert.match(log, /SETUP_WORKINGDIR\s+\S+/);
+  assert.match(log, /total\s+\S+/);
 });
 
 test('a failed build reports the failure', () => {
@@ -524,6 +614,65 @@ test('a failed build names a known cause and its fix', () => {
   assert.equal(result.status, 1);
   assert.match(result.stdout, /likely cause: The provisioning profile is missing this device/);
   assert.match(result.stdout, /eas device:create/);
+});
+
+function xcodeApp(root) {
+  const dir = join(root, 'code/native');
+  mkdirSync(join(dir, 'Demo.xcodeproj/xcshareddata/xcschemes'), { recursive: true });
+  writeFileSync(join(dir, 'Demo.xcodeproj/xcshareddata/xcschemes/Demo.xcscheme'), '<scheme/>');
+  writeFileSync(join(dir, 'Config.xcconfig'), 'PRODUCT_BUNDLE_IDENTIFIER = com.favdevs.demo\n');
+  writeFileSync(join(dir, 'App.swift'), 'import SwiftUI\n');
+  return dir;
+}
+
+test('add and scan accept a native Xcode app without eas.json', () => {
+  const { home, run, list } = sandbox();
+  const dir = xcodeApp(home);
+  const empty = join(home, 'code/empty');
+  mkdirSync(empty, { recursive: true });
+  const missing = run(['add', 'ghost', empty]);
+  assert.equal(missing.status, 1);
+  assert.match(missing.stdout, /no eas.json or Xcode project/);
+  assert.equal(run(['add', 'demo', dir]).status, 0);
+  assert.deepEqual(list(), [['demo', dir]]);
+  run(['add', 'demo', dir]);
+  assert.equal(list().length, 1);
+  const other = join(home, 'code/other');
+  mkdirSync(join(other, 'Other.xcodeproj'), { recursive: true });
+  run(['scan']);
+  assert.ok(list().some(([name, path]) => name === 'other' && path === other));
+});
+
+test('an Xcode app is built with xcodebuild and packed as an IPA', () => {
+  const { home, run } = sandbox();
+  const dir = xcodeApp(home);
+  writeFileSync(join(home, 'bin/xcodebuild'), `#!/bin/bash
+derived=""; config=Debug; sdk=iphoneos
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -derivedDataPath) derived=$2; shift;;
+    -configuration) config=$2; shift;;
+    -sdk) sdk=$2; shift;;
+  esac
+  shift
+done
+echo "xcodebuild config=$config sdk=$sdk derived=$derived" >> "$HOME/xcode-calls"
+product="$derived/Build/Products/$config-$sdk"
+mkdir -p "$product/Demo.app"
+echo app > "$product/Demo.app/Info.plist"
+`, { mode: 0o755 });
+  run(['add', 'demo', dir]);
+  const out = join(home, 'demo.ipa');
+  const result = run(['demo', '--output', out]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /built: /);
+  assert.equal(existsSync(out), true);
+  const calls = readFileSync(join(home, 'xcode-calls'), 'utf8');
+  assert.match(calls, /config=Debug sdk=iphoneos/);
+  assert.doesNotMatch(calls, /eas /);
+  assert.equal(run(['demo', '--android']).status, 2);
+  assert.equal(run(['update', 'demo', '--channel', 'production', '--message', 'x', '--ref', 'main']).status, 2);
+  assert.equal(run(['demo', '--submit']).status, 2);
 });
 
 test('the eas guard blocks cloud builds only', () => {

@@ -50,6 +50,7 @@ const ICONS = {
   terminal: '<rect x="2.5" y="4" width="19" height="16" rx="2.5"/><path d="m7 9.5 3 2.5-3 2.5M12.5 15h4.5"/>',
   copy: '<rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M15.5 8.5V5a1.5 1.5 0 0 0-1.5-1.5H5A1.5 1.5 0 0 0 3.5 5v9A1.5 1.5 0 0 0 5 15.5h3.5"/>',
   dot: '<circle cx="12" cy="12" r="3.2"/>',
+  info: '<circle cx="12" cy="12" r="9.2"/><path d="M12 11v6M12 7h.01"/>',
   globe: '<circle cx="12" cy="12" r="9.2"/><path d="M2.8 12h18.4M12 2.8c2.6 2.6 3.8 5.7 3.8 9.2s-1.2 6.6-3.8 9.2c-2.6-2.6-3.8-5.7-3.8-9.2S9.4 5.4 12 2.8"/>',
   broom: '<path d="M14.5 3.5 10 12M7 12.5h7.5l2 8H4.5z"/><path d="M8.5 16.5v4M12.5 16.5v4"/>',
 };
@@ -977,7 +978,7 @@ async function devSection(data, box) {
         <section class="card dev-term-card">
           <div class="card-head"><h2>${icon('terminal')}${live ? (view.session.external ? 'Metro: bundles and app logs' : 'Terminal') : view.session ? 'Last session’s log' : 'Terminal'}</h2>
             <div class="dev-tools">${live ? `<div class="seg sm" role="tablist"><button type="button" data-view="term" class="${mode() === 'term' ? 'on' : ''}">Terminal</button><button type="button" data-view="text" class="${mode() === 'text' ? 'on' : ''}">Text</button></div>` : ''}
-              ${view.session ? `<button class="btn sm ghost" type="button" data-copylog>${icon('copy')}Copy log</button><a class="btn sm ghost" href="/api/dev/${esc(name)}/log.txt" download aria-label="Download the log">${icon('download')}</a>` : ''}</div></div>
+              ${view.session ? `<button class="btn sm ghost" type="button" data-clearlog title="Clear the display; saved logs are kept"><kbd>c</kbd>Clear</button><button class="btn sm ghost" type="button" data-copylog>${icon('copy')}Copy log</button><a class="btn sm ghost" href="/api/dev/${esc(name)}/log.txt" download aria-label="Download the log">${icon('download')}</a>` : ''}</div></div>
           <div id="dev-prompt">${devPrompt(view.session)}</div>
           <div class="dev-term" id="dev-term" ${mode() === 'term' ? '' : 'hidden'}></div>
           <pre class="log dev-text" id="dev-text" ${mode() === 'text' ? '' : 'hidden'}>${view.session ? '' : `<div class="dev-empty">${icon('terminal')}<b>Expo’s terminal shows here</b><span>Start the dev server to run <code>npx expo start</code> on ${esc(machineName())}.</span></div>`}</pre>
@@ -992,10 +993,12 @@ async function devSection(data, box) {
   const redraw = async (session, fresh = false) => {
     if (token !== routing.token) return;
     const before = view.session;
-    view = fresh ? await get(`/api/dev/${encodeURIComponent(name)}`) : { ...view, session };
+    const refresh = fresh || before?.urls?.app !== session?.urls?.app;
+    view = refresh ? await get(`/api/dev/${encodeURIComponent(name)}`) : { ...view, session };
+    if (token !== routing.token) return;
     $('#dev-hero').innerHTML = devHero(view);
     $('#dev-prompt').innerHTML = devPrompt(view.session);
-    if (fresh || before?.urls?.app !== view.session?.urls?.app) $('#dev-side').innerHTML = `${devPhone(view)}${devReadiness(view)}${devAgents(name, view.session)}${devHistory(view)}`;
+    if (refresh) $('#dev-side').innerHTML = `${devPhone(view)}${devReadiness(view)}${devAgents(name, view.session)}${devHistory(view)}`;
     const web = devWebLink(view.session);
     if (devPending && view.session?.status === 'running' && web) { try { devPending.location.href = web; } catch {} devPending = null; }
     if (devPending && !devLive(view.session)) { try { devPending.close(); } catch {} devPending = null; }
@@ -1008,8 +1011,10 @@ async function devSection(data, box) {
   };
   // The plain text view: numbered lines, held open on the server until there are new ones.
   let cursor = 0;
+  let clearedThrough = 0;
   const text = $('#dev-text');
   const addLines = (lines) => {
+    lines = lines.filter((line) => line.n > clearedThrough);
     if (!lines.length) return;
     const stick = text.scrollHeight - text.scrollTop - text.clientHeight < 40;
     text.querySelector('.dev-empty')?.remove();
@@ -1020,7 +1025,7 @@ async function devSection(data, box) {
   if (view.session) {
     get(`/api/dev/${encodeURIComponent(name)}/log?tail=1500`).then((log) => {
       addLines(log.lines); cursor = log.next;
-      if (!log.lines.length && !live) text.innerHTML = '<div class="dev-empty"><b>No output was saved for this session.</b></div>';
+      if (!log.lines.length && !live && !clearedThrough) text.innerHTML = '<div class="dev-empty"><b>No output was saved for this session.</b></div>';
       text.scrollTop = text.scrollHeight;
       if (!live) return;
       (async function follow() {
@@ -1036,9 +1041,9 @@ async function devSection(data, box) {
   }
   // The terminal view: xterm.js on Expo's raw output, streamed from the Mac; what you type goes back to Expo.
   let term = null;
+  const pending = [];
   if (live) {
     const source = new EventSource(`/api/dev/${encodeURIComponent(name)}/stream`);
-    const pending = [];
     source.onmessage = (event) => { const bytes = Uint8Array.from(atob(event.data), (c) => c.charCodeAt(0)); if (term) term.write(bytes); else pending.push(bytes); };
     source.addEventListener('state', (event) => { const session = JSON.parse(event.data); if (session) redraw(session); });
     source.addEventListener('exit', () => { source.close(); setTimeout(() => { if (token === routing.token) route(); }, 600); });
@@ -1085,6 +1090,14 @@ async function devSection(data, box) {
       return;
     }
     if (target.dataset.copy !== undefined) { flash(await copyText(target.dataset.copy) ? 'Copied' : 'Couldn’t copy', false); return; }
+    if (target.dataset.clearlog !== undefined) {
+      clearedThrough = Math.max(cursor, view.session?.lineCount ?? 0);
+      text.replaceChildren();
+      pending.length = 0;
+      term?.reset();
+      if (devLive(view.session) && !view.session.external) await send({ key: 'c' });
+      return;
+    }
     if (target.dataset.copylog !== undefined) {
       const log = await get(`/api/dev/${encodeURIComponent(name)}/log?tail=2000`);
       flash(await copyText(log.lines.map((line) => line.text).join('\n')) ? `Copied ${plural(log.lines.length, 'line')}` : 'Couldn’t copy', false);
@@ -1839,6 +1852,22 @@ async function setupPage() {
   };
 }
 
+const DISK_INFO = {
+  derived: 'Intermediate Xcode build and indexing files. Clearing keeps the separate compilation cache, your source code and saved builds. The next build may take longer.',
+  'compile-cache': 'Reusable compiler results that speed up Xcode builds. Recreated automatically after clearing; the next build may take longer.',
+  'device-support': 'Xcode support files and debugging symbols for physical iOS devices. Clearing may require Xcode to prepare or download them again when debugging a device.',
+  pods: 'Cached CocoaPods downloads for native iOS dependencies. Clearing does not remove project source; dependencies may need to be downloaded again.',
+  gradle: 'Cached Android dependencies and Gradle build data. Clearing may make the next Android build download dependencies and compile again.',
+  work: 'Temporary macbuild workspaces and cached source checkouts. Clearing keeps build history, logs, saved app packages, project source and settings. The next build may take longer.',
+  simulators: 'Clear removes only simulators whose runtimes are no longer available, including their apps and data. Available simulators stay. The size shown includes all simulator devices, not just those that can be removed.',
+  history: 'Saved build records, logs and retained IPA/APK/AAB files. These are kept when clearing work folders and cannot be cleared here. Automatic retention limits appear in Storage.',
+};
+function diskInfo(item) {
+  const description = DISK_INFO[item.key];
+  if (!description) return '';
+  return `<button type="button" class="disk-info" data-tip="${esc(item.label)}" data-sub="${esc(description)}" aria-label="${esc(`About ${item.label}: ${description}`)}">${icon('info')}</button>`;
+}
+
 async function settingsPage() {
   const [data, setup] = await Promise.all([get('/api/system'), get('/api/setup').catch(() => ({}))]);
   const canPush = 'PushManager' in window && 'serviceWorker' in navigator;
@@ -1921,7 +1950,7 @@ async function settingsPage() {
   loadDevices();
   const drawDisk = (disk) => {
     const clearable = disk.items.filter((item) => item.cleanable && item.bytes).reduce((sum, item) => sum + item.bytes, 0);
-    $('#disk').innerHTML = `<div class="rows">${disk.items.map((item) => `<div class="row"><span class="main"><span class="title">${esc(item.label)}</span></span>
+    $('#disk').innerHTML = `<div class="rows">${disk.items.map((item) => `<div class="row"><span class="main"><span class="title disk-label">${esc(item.label)}${diskInfo(item)}</span></span>
       <span class="end"><span class="num">${item.bytes === null ? '—' : item.bytes ? (item.bytes >= 1e9 ? gb(item.bytes) : mb(item.bytes)) : 'Empty'}</span>${item.cleanable ? `<button class="btn sm" data-clean="${esc(item.key)}" data-label="${esc(item.label)}" ${item.bytes || item.key === 'simulators' ? '' : 'disabled'}>Clear</button>` : '<span class="btn sm ghost" style="visibility:hidden">Clear</span>'}</span></div>`).join('')}</div>
       ${clearable ? `<div class="card-foot">${clearable >= 1e9 ? gb(clearable) : mb(clearable)} can be cleared</div>` : ''}`;
   };
@@ -2090,8 +2119,11 @@ function showTip(target) {
 }
 document.addEventListener('pointerover', (event) => { if (event.target.dataset?.tip !== undefined) showTip(event.target); else hideTip(); });
 document.addEventListener('focusin', (event) => { if (event.target.dataset?.tip !== undefined) showTip(event.target); });
+document.addEventListener('focusout', (event) => { if (event.target.dataset?.tip !== undefined) hideTip(); });
+document.addEventListener('keydown', (event) => { if (event.key === 'Escape') hideTip(); });
 document.addEventListener('click', async (event) => {
   if (event.target.dataset?.tip !== undefined) { showTip(event.target); return; }
+  hideTip();
   const cancel = event.target.closest('[data-cancel]');
   const rebuild = event.target.closest('[data-rebuild]');
   const submit = event.target.closest('[data-submit]');

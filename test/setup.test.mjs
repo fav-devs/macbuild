@@ -7,7 +7,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   SetupFlow, applyAction, checkApp, describeAction, detectTailscale, nameApps, ownReview, quickScan, readApp, readProjects, sanitizeFound, sanitizeReview, writeSetting,
@@ -53,6 +53,20 @@ function flowFor(dir, env, hooks = {}) {
 }
 async function settled(flow) { let view = await flow.view(); while (view.busy) { await flow.wait(); view = await flow.view(); } return view; }
 const values = (view) => Object.fromEntries(view.fields.map((field) => [field.id, field.value]));
+
+test('the quick scan finds a native Xcode app under ios/ and does not require eas.json', () => {
+  const { dir } = home();
+  mkdirSync(join(dir, 'code/lantern/ios/Lantern.xcodeproj/xcshareddata/xcschemes'), { recursive: true });
+  writeFileSync(join(dir, 'code/lantern/ios/Lantern.xcodeproj/xcshareddata/xcschemes/Lantern.xcscheme'), '<scheme/>');
+  writeFileSync(join(dir, 'code/lantern/ios/Config.xcconfig'), 'PRODUCT_BUNDLE_IDENTIFIER = com.acme.lantern\n');
+  const apps = nameApps(quickScan({ home: dir }));
+  const lantern = apps.find((app) => app.path.endsWith(`${sep}lantern${sep}ios`) || app.path.endsWith('/lantern/ios'));
+  assert.ok(lantern, `xcode app missing from ${apps.map((app) => app.path).join(', ')}`);
+  assert.equal(lantern.framework, 'xcode');
+  assert.equal(lantern.bundleId, 'com.acme.lantern');
+  assert.deepEqual(lantern.profiles, ['development', 'simulator', 'production']);
+  assert.deepEqual(checkApp({ ...lantern, name: 'lantern' }), []);
+});
 
 test('the quick scan finds Expo apps, skips examples in node_modules, and names apps after their repository when the folder is generic', () => {
   const { dir } = home();

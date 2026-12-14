@@ -29,4 +29,6 @@ macbuild log parley
 
 Publishing uses a separate checkout of a commit reachable from an origin branch, so uncommitted files do not ship and the original project is not modified. No native build or store submission runs. Projects need `expo-updates` configured and an installed release with a matching channel and compatible runtime. JavaScript and asset changes can ship OTA; native module, configuration, or runtime changes may require a new local build. A successful publish does not mean every installed app has already downloaded it. Stopping a publish does not roll back an update already accepted by Expo.
 
+That checkout lacks the files git ignores (generated sources). If the app has `scripts/ota-prepare.mjs`, macbuild runs it there before publishing. (A file, not a `package.json` script: those are part of the runtime fingerprint.)
+
 The CLI blocks until publication finishes and records the result in the same history used by `macbuild builds`, `show`, `log`, and the MCP read tools. For dashboard publishes, agents can use `macbuild wait <id>` rather than polling.

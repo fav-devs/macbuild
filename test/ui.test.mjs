@@ -4,6 +4,65 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../ui/public/app.js', import.meta.url), 'utf8');
+test('Clear empties both terminal views and forwards Expo c only to a controllable live session', async () => {
+  const start = source.indexOf('    if (target.dataset.clearlog !== undefined)');
+  const handler = source.slice(start, source.indexOf('    if (target.dataset.copylog !== undefined)', start));
+  for (const session of [{ status: 'running', lineCount: 15 }, { status: 'running', external: true, lineCount: 15 }, { status: 'stopped', lineCount: 15 }]) {
+    let textCleared = false;
+    let terminalCleared = false;
+    const requests = [];
+    const result = await runInNewContext(`let clearedThrough = 0; const pending = ['old output']; (async () => { ${handler} })().then(() => ({ clearedThrough, pending: pending.length }))`, {
+      target: { dataset: { clearlog: '' } }, cursor: 12, view: { session },
+      text: { replaceChildren: () => { textCleared = true; } },
+      term: { reset: () => { terminalCleared = true; } },
+      devLive: (item) => item.status === 'running', send: async (body) => requests.push(body.key),
+    });
+    assert.equal(textCleared, true);
+    assert.equal(terminalCleared, true);
+    assert.equal(result.clearedThrough, 15);
+    assert.equal(result.pending, 0);
+    assert.deepEqual(requests, session.status === 'running' && !session.external ? ['c'] : []);
+  }
+  assert.match(source, /data-clearlog title="Clear the display; saved logs are kept"/);
+  assert.match(source, /lines = lines.filter\(\(line\) => line.n > clearedThrough\)/);
+});
+
+test('dev server link changes fetch a fresh QR code before redrawing the phone card', async () => {
+  const start = source.indexOf('  const redraw = async (session, fresh = false) =>');
+  const redrawSource = source.slice(start, source.indexOf('  const send = async (body)', start));
+  const session = { status: 'running', urls: { app: 'exp+parley://?_expo_url=http%3A%2F%2F10.0.0.2%3A8081' } };
+  const nodes = Object.fromEntries(['#dev-hero', '#dev-prompt', '#dev-side'].map((selector) => [selector, { innerHTML: '' }]));
+  const requests = [];
+  await runInNewContext(`let view = { session: { urls: {} }, qr: '' }; let devPending = null; ${redrawSource}\nredraw(session)`, {
+    session, token: 1, routing: { token: 1 }, name: 'parley',
+    get: async (path) => { requests.push(path); return { session, qr: '<svg>fresh QR</svg>' }; },
+    $: (selector) => nodes[selector], devHero: () => '', devPrompt: () => '', devWebLink: () => '',
+    devPhone: (view) => view.qr, devReadiness: () => '', devAgents: () => '', devHistory: () => '',
+  });
+  assert.deepEqual(requests, ['/api/dev/parley']);
+  assert.equal(nodes['#dev-side'].innerHTML, '<svg>fresh QR</svg>');
+});
+
+test('disk categories explain cleanup and preserved history with accessible info buttons', () => {
+  const diskSource = source.slice(source.indexOf('const DISK_INFO ='), source.indexOf('async function settingsPage('));
+  const escape = (text) => String(text).replace(/[&<>"']/g, (character) => `&#${character.charCodeAt(0)};`);
+  const renderInfo = (item) => runInNewContext(`${diskSource}\ndiskInfo(item)`, { item, esc: escape, icon: () => '<svg></svg>' });
+  for (const key of ['derived', 'compile-cache', 'device-support', 'pods', 'gradle', 'work', 'simulators', 'history']) {
+    const html = renderInfo({ key, label: 'Disk category' });
+    assert.match(html, /type="button" class="disk-info"/);
+    assert.match(html, /data-tip="Disk category" data-sub="[^"]+"/);
+    assert.match(html, /aria-label="About Disk category:/);
+  }
+  assert.match(renderInfo({ key: 'work', label: 'Work' }), /keeps build history, logs, saved app packages, project source and settings/);
+  assert.match(renderInfo({ key: 'history', label: 'History' }), /cannot be cleared here/);
+  assert.match(renderInfo({ key: 'simulators', label: 'Simulators' }), /size shown includes all simulator devices/);
+  const escaped = renderInfo({ key: 'work', label: '<Work "files">' });
+  assert.doesNotMatch(escaped, /<Work/);
+  assert.match(escaped, /&#34;files&#34;/);
+  assert.equal(renderInfo({ key: 'unknown', label: 'Unknown' }), '');
+  assert.match(source, /\$\{diskInfo\(item\)\}/);
+});
+
 const header = source.slice(source.indexOf('function buildHead('), source.indexOf('function buildAlert('));
 const badges = source.match(/^const (?:badge|buildBadge) = .*;$/gm).join('\n');
 function render(build) {

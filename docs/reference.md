@@ -15,7 +15,7 @@
 | `~/.local/share/macbuild/dev` | Dev server logs: the last 20 sessions of each app, and how each was started |
 | `~/.local/share/macbuild/dev.sock` | Where the `metro.config.js` line reaches the dashboard. Only you can open it. |
 | `~/.node_modules/@fav-devs/macbuild` | A link to macbuild, so that line finds it without a dependency in the app |
-| `~/.cache/macbuild` | Work folders and checkouts. Safe to delete between builds. |
+| `~/.cache/macbuild` | Temporary work folders and checkouts, removed when jobs finish (including failure or cancellation). Leftovers from interrupted or older runs are safe to delete between builds. History, logs, saved app packages and shared dependency/compiler caches are stored separately. |
 | `~/Library/Logs/<name>-<platform>-build-<profile>.log` | The log of the last terminal build of each app, platform and profile |
 | `~/Library/Logs/macbuild-ui.log` | The web UI's own log |
 | `~/Library/Logs/macbuild-menubar.log` | The menu bar extra |

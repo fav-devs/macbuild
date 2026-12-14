@@ -1,3 +1,7 @@
-// Opt-in via `macbuild --fast`: Xcode 26 compilation caching (C/C++/Obj-C and Swift), content-addressed in
-// ~/Library/Developer/Xcode/DerivedData/CompilationCache.noindex, so unchanged files are not recompiled next build.
+// Default for local builds (`macbuild --no-fast` turns it off): Xcode 26 compilation caching
+// (C/C++/Obj-C and Swift), so unchanged files are not recompiled next build.
+// The cache has to live outside the build's derived-data folder: the EAS build sets its own derivedDataPath
+// (<work dir>/ios/build) and Xcode keeps the cache inside it by default, and macbuild wipes the work directory
+// at the start of every --fast build, which threw the cache away each time.
 COMPILATION_CACHE_ENABLE_CACHING = YES
+COMPILATION_CACHE_CAS_PATH = $(HOME)/.cache/macbuild/xcode-cache

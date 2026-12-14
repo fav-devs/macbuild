@@ -40,6 +40,8 @@ macbuild myapp --skip-unchanged --install     # rebuild only if native code chan
 macbuild myapp --profile simulator --install  # open it in the iOS Simulator
 macbuild myapp --submit --ref main            # production build, uploaded to TestFlight
 macbuild myapp --android --install            # Android APK, on the phone connected with adb
+macbuild add mynative ~/code/mynative/ios     # a native Xcode app (the folder with the .xcodeproj)
+macbuild mynative --install                   # its Debug build, on your iPhone
 ```
 
 When a build fails, macbuild says the likely cause and how to fix it. Every option and setting is in [builds and settings](docs/builds.md).

@@ -90,6 +90,21 @@ test('Expo output gives links, readiness, bundling progress per platform, errors
   assert.equal(parsePrompt(session, 'Logs for your project will appear below.'), null);
 });
 
+test('Expo Metro and Web colon labels populate phone links and readiness', () => {
+  const session = { status: 'starting', port: 8081, urls: {}, bundles: {} };
+  const link = 'exp+parley://?_expo_url=http%3A%2F%2F10.0.0.2%3A8081';
+  parseLine(session, `› Metro: ${link}`, true);
+  assert.deepEqual(session.urls, {});
+  parseLine(session, `› Metro: ${link}`);
+  parseLine(session, '› Web: http://localhost:8081');
+  assert.equal(session.status, 'running');
+  assert.ok(session.readyAt);
+  assert.equal(session.urls.app, link);
+  assert.equal(session.urls.web, 'http://localhost:8081');
+  parseLine(session, '› Metro: exp://10.0.0.2:8081');
+  assert.equal(session.urls.app, 'exp://10.0.0.2:8081');
+});
+
 test('readiness: what each project needs before it can run a dev server', () => {
   const { dir } = home();
   const habit = readiness({ name: 'habit', dir: join(dir, 'code/habit') }, { builds: [{ project: 'habit', status: 'success', devClient: true, createdAt: Date.now() }] });

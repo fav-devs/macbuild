@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds an Expo app on this Mac (eas build --local), answering the EAS prompts.
+# Builds Expo (eas build --local) and native Xcode iOS apps on this Mac.
 #   macbuild <project> [--platform ios|android] [--profile NAME] [--ref REF] [--install] [--submit] [--skip-unchanged]
 #   --platform ios|android  default ios; --android is short for --platform android
 #   --profile NAME     eas.json build profile (default development, or production with --submit)
@@ -8,7 +8,8 @@
 #   --screenshot PATH  with --install on a simulator, save a screenshot of the app once it's open
 #   --submit           upload to TestFlight or Google Play afterwards (eas submit); --testflight works too
 #   --skip-unchanged   reuse the last build of this profile when the native code hasn't changed
-#   --fast             fixed work directory + Xcode compilation caching, so later builds reuse compiled output
+#   --fast             (default) fixed work directory + Xcode compilation caching, so later builds reuse compiled output
+#   --no-fast          throwaway work directory, without the Xcode compilation cache
 #   --send             Taildrop the build to MACBUILD_TAILDROP_TARGET
 #   --output PATH      where the build goes (default: your Desktop)
 #   macbuild update <project> --profile production --channel production --message "Fix" --ref main [--environment production] [--platform ios|android|all]
@@ -43,6 +44,7 @@ valid_name() { case "$1" in ""|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) return 1;; esac;
 has_name() { N="$1" awk -F'|' '$1==ENVIRON["N"]{f=1} END{exit !f}' "$PROJECTS" 2>/dev/null; }
 has_dir() { D="$1" awk -F'|' '$2==ENVIRON["D"]{f=1} END{exit !f}' "$PROJECTS" 2>/dev/null; }
 slug() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | sed 's/^-*//; s/-*$//'; }
+iso_now() { python3 -c 'from datetime import datetime; print(datetime.now().astimezone().isoformat(timespec="seconds"))'; }
 android_env() {
   # Android Studio's usual SDK and Java, unless the env file says otherwise. Exported, since eas and Gradle read them.
   if [ -z "${ANDROID_HOME:-}" ] && [ -d "$HOME/Library/Android/sdk" ]; then ANDROID_HOME="$HOME/Library/Android/sdk"; fi
@@ -57,27 +59,40 @@ add_project() {
   local name="$1" dir
   valid_name "$name" || { echo "bad name: $name (letters, digits, '.', '_' and '-', starting with a letter or digit)"; return 1; }
   dir=$(cd "$2" 2>/dev/null && pwd) || { echo "no such folder: $2"; return 1; }
-  [ -f "$dir/eas.json" ] || { echo "no eas.json in $dir"; return 1; }
+  if [ ! -f "$dir/eas.json" ]; then
+    node "$ROOT/lib/xcode.mjs" kind "$dir" 2>/dev/null | grep -q xcode || { echo "no eas.json or Xcode project in $dir"; return 1; }
+  fi
   mkdir -p "$CONFIG"; touch "$PROJECTS"
   N="$name" awk -F'|' '$1!=ENVIRON["N"]' "$PROJECTS" > "$PROJECTS.tmp"
   echo "$name|$dir" >> "$PROJECTS.tmp"; mv "$PROJECTS.tmp" "$PROJECTS"; echo "added $name: $dir"
 }
+register_dir() {
+  local dir="$1" name repo n
+  has_dir "$dir" && return 0
+  name=$(slug "$(basename "$dir")"); name=${name:-app}
+  if has_name "$name"; then
+    repo=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) && repo=$(slug "$(basename "$repo")")
+    if [ -n "$repo" ] && [ "$repo" != "$name" ] && ! has_name "$repo-$name"; then name="$repo-$name"
+    else n=2; while has_name "$name-$n"; do n=$((n + 1)); done; name="$name-$n"; fi
+  fi
+  add_project "$name" "$dir"
+}
 scan_projects() {
-  # Expo apps under the usual project folders; an app already listed keeps its name. When two apps share a folder name
-  # (apps/mobile in two monorepos), the second is named after its repository too, so neither replaces the other.
-  local root file dir name repo n
+  # Expo apps (eas.json) and native Xcode apps under the usual project folders. An app already listed keeps its name.
+  # When two apps share a folder name (apps/mobile in two monorepos), the second is named after its repository too.
+  local root file dir
   for root in "$HOME/Documents" "$HOME/Developer" "$HOME/Projects" "$HOME/code" "$HOME/src"; do
     [ -d "$root" ] || continue
     find "$root" -maxdepth 4 -name eas.json -not -path '*/node_modules/*' -not -path '*/.git/*' 2>/dev/null | while read -r file; do
+      register_dir "$(dirname "$file")"
+    done
+    find "$root" -maxdepth 4 \( -name '*.xcodeproj' -o -name 'project.yml' \) \
+      -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/Pods/*' -not -path '*/DerivedData/*' \
+      -not -path '*/build/*' -not -path '*/.build/*' 2>/dev/null | while read -r file; do
       dir=$(dirname "$file")
-      has_dir "$dir" && continue
-      name=$(slug "$(basename "$dir")"); name=${name:-app}
-      if has_name "$name"; then
-        repo=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) && repo=$(slug "$(basename "$repo")")
-        if [ -n "$repo" ] && [ "$repo" != "$name" ] && ! has_name "$repo-$name"; then name="$repo-$name"
-        else n=2; while has_name "$name-$n"; do n=$((n + 1)); done; name="$name-$n"; fi
-      fi
-      add_project "$name" "$dir"
+      [ -f "$dir/eas.json" ] && continue
+      [ -f "$(dirname "$dir")/eas.json" ] && continue
+      register_dir "$dir"
     done
   done
 }
@@ -323,7 +338,7 @@ case "${1:-}" in
   ask) shift; exec node "$ROOT/lib/ask.mjs" "$@";;
 esac
 ARGC=$#
-NAME=""; PROFILE=""; PLATFORM="ios"; FAST=0; SEND=0; INSTALL=0; SUBMIT=0; TESTFLIGHT=0; SKIP_UNCHANGED=0; OUT=""; REF=""; SCREENSHOT=""; SUBMIT_ONLY=""
+NAME=""; PROFILE=""; PLATFORM="ios"; FAST=1; SEND=0; INSTALL=0; SUBMIT=0; TESTFLIGHT=0; SKIP_UNCHANGED=0; OUT=""; REF=""; SCREENSHOT=""; SUBMIT_ONLY=""
 UPDATE=0; CHANNEL=""; MESSAGE=""; ENVIRONMENT=""
 if [ "${1:-}" = update ] || [ "${1:-}" = ota ]; then UPDATE=1; PLATFORM=all; shift; fi
 while [ $# -gt 0 ]; do
@@ -338,10 +353,10 @@ while [ $# -gt 0 ]; do
     --submit-only) SUBMIT_ONLY="${2:?--submit-only needs an artifact path}"; SUBMIT=1; shift;;
     --ref) REF="${2:?--ref needs a branch or commit}"; shift;;
     --screenshot) SCREENSHOT="${2:?--screenshot needs a path}"; shift;;
-    --fast) FAST=1;; --send) SEND=1;; --install) INSTALL=1;; --submit) SUBMIT=1;; --testflight) TESTFLIGHT=1; SUBMIT=1;;
+    --fast) FAST=1;; --no-fast) FAST=0;; --send) SEND=1;; --install) INSTALL=1;; --submit) SUBMIT=1;; --testflight) TESTFLIGHT=1; SUBMIT=1;;
     --skip-unchanged) SKIP_UNCHANGED=1;;
     --list) cat "$PROJECTS" 2>/dev/null; exit 0;;
-    -h|--help) sed -n '2,15p' "$0"; exit 0;;
+    -h|--help) sed -n '2,16p' "$0"; exit 0;;
     -*) echo "unknown option $1"; exit 2;;
     *) NAME="$1";;
   esac; shift
@@ -351,10 +366,10 @@ if [ "$ARGC" = 0 ] && [ -t 0 ] && [ -t 1 ]; then
   node "$ROOT/lib/setup-cli.mjs" --first-run; rc=$?
   [ "$rc" = 3 ] || exit "$rc"
 fi
-[ -n "$NAME" ] || { echo "usage: macbuild <project> [--platform ios|android] [--install|--submit|--fast|--send|--profile NAME]"; [ "$ARGC" = 0 ] && echo "new here? macbuild setup walks you through it"; exit 2; }
+[ -n "$NAME" ] || { echo "usage: macbuild <project> [--platform ios|android] [--install|--submit|--send|--profile NAME]"; [ "$ARGC" = 0 ] && echo "new here? macbuild setup walks you through it"; exit 2; }
 case "$PLATFORM:$UPDATE" in ios:*|android:*|all:1) ;; *) echo "--platform is ios or android (or all for OTA)"; exit 2;; esac
 if [ "$UPDATE" = 1 ]; then
-  [ "$INSTALL$SEND$SKIP_UNCHANGED$SUBMIT$FAST" = 00000 ] && [ -z "$OUT$SCREENSHOT$SUBMIT_ONLY" ] || { echo "OTA cannot build, install, or submit to a store"; exit 2; }
+  [ "$INSTALL$SEND$SKIP_UNCHANGED$SUBMIT" = 0000 ] && [ -z "$OUT$SCREENSHOT$SUBMIT_ONLY" ] || { echo "OTA cannot build, install, or submit to a store"; exit 2; }
   PROFILE="${PROFILE:-production}"
 else
   [ -z "$CHANNEL$MESSAGE$ENVIRONMENT" ] || { echo "--channel, --message, and --environment need macbuild update"; exit 2; }
@@ -371,7 +386,16 @@ fi
 if [ "$SUBMIT" = 1 ]; then PROFILE="${PROFILE:-production}"; fi
 PROFILE="${PROFILE:-development}"
 APP_DIR=$(N="$NAME" awk -F'|' '$1==ENVIRON["N"]{print $2}' "$PROJECTS" 2>/dev/null); APP_DIR="${APP_DIR:-$HOME/Documents/$NAME}"
-[ -f "$APP_DIR/eas.json" ] || { echo "no eas.json in $APP_DIR"; exit 1; }
+KIND=expo
+if [ ! -f "$APP_DIR/eas.json" ]; then
+  node "$ROOT/lib/xcode.mjs" kind "$APP_DIR" 2>/dev/null | grep -q xcode || { echo "no eas.json or Xcode project in $APP_DIR"; exit 1; }
+  KIND=xcode
+fi
+if [ "$KIND" = xcode ]; then
+  [ "$UPDATE" = 0 ] || { echo "Xcode apps have no OTA; build a new binary with macbuild $NAME"; exit 2; }
+  [ "$PLATFORM" = ios ] || { echo "Xcode apps build iOS only"; exit 2; }
+  [ "$SUBMIT" = 0 ] && [ -z "$SUBMIT_ONLY" ] || { echo "Xcode apps are not uploaded with eas submit yet; install with --install"; exit 2; }
+fi
 if [ "$UPDATE" = 1 ]; then
   UPDATE_CONFIG=$(node "$ROOT/lib/update.mjs" "$APP_DIR/eas.json" "$PROFILE" "$CHANNEL" "$ENVIRONMENT" "$MESSAGE" "$REF" "$PLATFORM") || exit 2
   while IFS='=' read -r key value; do case "$key" in channel) CHANNEL=$value;; environment) ENVIRONMENT=$value;; esac; done <<< "$UPDATE_CONFIG"
@@ -467,15 +491,15 @@ export PATH="$HOME/.local/bin:$PATH"; unset DEVELOPER_DIR
 # The web UI ignores this process's stdout, so every later echo has to land in the build log.
 [ -n "$OWN_LOG" ] && exec >> "$LOG" 2>&1
 if [ "$UPDATE" = 0 ] && [ "$PLATFORM" = android ] && [ -z "$SUBMIT_ONLY" ]; then android_env; fi
-# macbuild owns the EAS work directory: --fast keeps one per app and profile (cleared when the next one starts) and
-# every other build gets a fresh one, removed when it ends.
 if [ "$UPDATE" = 1 ]; then
   WORK=$(mktemp -d "${TMPDIR:-/tmp}/macbuild-update.XXXXXX") || exit 1
   export TMPDIR="$WORK"
 elif [ -n "$SUBMIT_ONLY" ]; then
   :
 elif [ "$FAST" = 1 ]; then
-  export EAS_LOCAL_BUILD_WORKINGDIR="$CACHE/work-$NAME-$PLATFORM-$PROFILE"; rm -rf "$EAS_LOCAL_BUILD_WORKINGDIR"; mkdir -p "$EAS_LOCAL_BUILD_WORKINGDIR"
+  WORK="$CACHE/work-$NAME-$PLATFORM-$PROFILE"
+  rm -rf "$WORK"; mkdir -p "$WORK" || exit 1
+  export EAS_LOCAL_BUILD_WORKINGDIR="$WORK"
   export XCODE_XCCONFIG_FILE="$ROOT/lib/fast.xcconfig"
 else
   WORK=$(mktemp -d "${TMPDIR:-/tmp}/macbuild-work.XXXXXX") || exit 1
@@ -522,10 +546,72 @@ run_eas() {
   WATCHER=$!
   wait "$EAS_PID"; status=$?
   kill "$WATCHER" 2>/dev/null; wait "$WATCHER" 2>/dev/null
-  rm -f "$FIFO" "$SNAP"; EAS_PID=""; WATCHER=""; FIFO=""; SNAP=""; return $status
+  rm -f "$FIFO" "$SNAP"; EAS_PID=""; WATCHER=""; FIFO=""; SNAP=""
+  node "$ROOT/lib/phases.mjs" "$LOG" >> "$LOG" 2>/dev/null || true
+  return $status
+}
+detect_team() {
+  if [ -n "${MACBUILD_DEVELOPMENT_TEAM:-}" ]; then printf '%s\n' "$MACBUILD_DEVELOPMENT_TEAM"; return; fi
+  security find-identity -v 2>/dev/null | grep -o '([A-Z0-9]\{10\})' | head -1 | tr -d '()'
+}
+pack_app() {
+  local app="$1" dest="$2" sim="$3" stage
+  if [ "$sim" = 1 ]; then
+    tar -C "$(dirname "$app")" -czf "$dest" "$(basename "$app")"
+  else
+    stage=$(mktemp -d "${TMPDIR:-/tmp}/macbuild-ipa.XXXXXX") || return 1
+    mkdir -p "$stage/Payload"
+    cp -R "$app" "$stage/Payload/"
+    (cd "$stage" && zip -qr "$dest" Payload)
+    rm -rf "$stage"
+  fi
+}
+run_xcode_build() {
+  local info key value flag project scheme generate config sdk dest derived product app team status
+  info=$(node "$ROOT/lib/xcode.mjs" inspect "$APP_DIR") || return 1
+  flag=-project; project=""; scheme=""; generate=""
+  while IFS='=' read -r key value; do
+    case "$key" in
+      flag) flag=$value;;
+      project) project=$value;;
+      scheme) scheme=$value;;
+      generate) generate=$value;;
+    esac
+  done <<< "$info"
+  if [ -n "$generate" ] && command -v xcodegen >/dev/null; then
+    echo "[XCODE] $(iso_now) xcodegen generate" >> "$LOG"
+    (cd "$APP_DIR" && xcodegen generate) >> "$LOG" 2>&1 || return 1
+    info=$(node "$ROOT/lib/xcode.mjs" inspect "$APP_DIR") || return 1
+    while IFS='=' read -r key value; do
+      case "$key" in flag) flag=$value;; project) project=$value;; scheme) scheme=$value;; esac
+    done <<< "$info"
+  fi
+  [ -n "$project" ] && [ -n "$scheme" ] || { echo "could not find an Xcode project or scheme in $APP_DIR" >&2; return 1; }
+  config=Debug
+  [ "$PROFILE" = production ] && config=Release
+  if [ "$SIMULATOR" = 1 ]; then
+    sdk=iphonesimulator; dest="generic/platform=iOS Simulator"; product="$config-iphonesimulator"
+  else
+    sdk=iphoneos; dest="generic/platform=iOS"; product="$config-iphoneos"
+  fi
+  derived="$CACHE/xcode-dd-$NAME-$PLATFORM-$PROFILE"
+  mkdir -p "$derived"
+  team=$(detect_team)
+  echo "[XCODE] $(iso_now) xcodebuild $scheme $config $sdk" >> "$LOG"
+  set -- xcodebuild "$flag" "$project" -scheme "$scheme" -configuration "$config" -sdk "$sdk" \
+    -destination "$dest" -derivedDataPath "$derived" -allowProvisioningUpdates
+  [ -n "$team" ] && set -- "$@" DEVELOPMENT_TEAM="$team"
+  [ -n "${MACBUILD_BUNDLE_ID:-}" ] && set -- "$@" PRODUCT_BUNDLE_IDENTIFIER="$MACBUILD_BUNDLE_ID"
+  (cd "$APP_DIR" && "$@") >> "$LOG" 2>&1
+  status=$?
+  app=$(find "$derived/Build/Products/$product" -maxdepth 1 -name '*.app' 2>/dev/null | head -1)
+  [ -n "$app" ] && [ -d "$app" ] || return "${status:-1}"
+  pack_app "$app" "$BUILT" "$SIMULATOR" || return 1
+  return 0
 }
 profile_env() {
   export EAS_BUILD_PROFILE="$PROFILE"
+  [ -f "$APP_DIR/eas.json" ] || return 0
   eval "$(node "$ROOT/lib/profile.mjs" --export-env "$APP_DIR/eas.json" "$PROFILE" 2>/dev/null | python3 -c '
 import json, sys, shlex
 raw = sys.stdin.read().strip()
@@ -546,7 +632,8 @@ if [ -n "$SUBMIT_ONLY" ]; then
   cd "$APP_DIR" || exit 1
   profile_env
   SUBMIT_PROFILE=$(node -e 'const profiles = JSON.parse(require("fs").readFileSync("eas.json", "utf8")).submit || {}; console.log(profiles[process.argv[1]] ? process.argv[1] : "production")' "$PROFILE") || exit 1
-  echo "[SUBMIT] Uploading existing artifact (no rebuild)"
+  echo "[SUBMIT] $(iso_now) Uploading existing artifact (no rebuild)" >> "$LOG"
+  [ -n "$OWN_LOG" ] || echo "uploading existing artifact (no rebuild)"
   run_eas submit --platform "$PLATFORM" --profile "$SUBMIT_PROFILE" --path "$ARTIFACT" --non-interactive --wait
   STATUS=$?
   [ "$STATUS" = 0 ] || { echo "upload failed (exit $STATUS); configure submission credentials with eas submit in a terminal"; exit "$STATUS"; }
@@ -657,7 +744,13 @@ if [ "$UPDATE" = 1 ]; then
   node "$ROOT/lib/update.mjs" "$APP_DIR/eas.json" "$PROFILE" "$CHANNEL" "$ENVIRONMENT" "$MESSAGE" "$REF" "$PLATFORM" >/dev/null || exit 2
   profile_env
   export EXPO_NO_DOTENV=1 CI=1
-  echo "[UPDATE] Publishing OTA to $CHANNEL ($ENVIRONMENT, $PLATFORM)" >> "$LOG"
+  # A checkout lacks the files git ignores (generated sources). The app makes them with scripts/ota-prepare.mjs, if it has one.
+  # A file rather than a package.json script: package.json scripts are part of the runtime fingerprint, so adding one would cut off installed builds.
+  if [ -f scripts/ota-prepare.mjs ]; then
+    echo "[UPDATE] $(iso_now) Running scripts/ota-prepare.mjs" >> "$LOG"
+    node scripts/ota-prepare.mjs >> "$LOG" 2>&1 || { echo "ota-prepare failed; log: $LOG"; tail -n 8 "$LOG"; exit 1; }
+  fi
+  echo "[UPDATE] $(iso_now) Publishing OTA to $CHANNEL ($ENVIRONMENT, $PLATFORM)" >> "$LOG"
   run_eas update --channel "$CHANNEL" --message "$MESSAGE" --environment "$ENVIRONMENT" --platform "$PLATFORM" --non-interactive
   STATUS=$?
   [ "$STATUS" = 0 ] || { echo "OTA publish failed (exit $STATUS); log: $LOG"; tail -n 8 "$LOG"; exit "$STATUS"; }
@@ -670,8 +763,8 @@ fi
 EXT=""; SIMULATOR=0; MISSING=0
 while IFS='=' read -r key value; do
   case "$key" in artifact) EXT=$value;; simulator) SIMULATOR=$value;; missing) MISSING=$value;; esac
-done < <(node "$ROOT/lib/profile.mjs" "$APP_DIR/eas.json" "$PROFILE" "$PLATFORM" 2>/dev/null)
-[ "$MISSING" = 0 ] || { echo "no build profile \"$PROFILE\" in $APP_DIR/eas.json"; exit 1; }
+done < <(node "$ROOT/lib/profile.mjs" "$([ "$KIND" = xcode ] && echo "$APP_DIR" || echo "$APP_DIR/eas.json")" "$PROFILE" "$PLATFORM" 2>/dev/null)
+[ "$MISSING" = 0 ] || { echo "no build profile \"$PROFILE\" for $NAME"; exit 1; }
 if [ -z "$EXT" ]; then EXT=ipa; [ "$PLATFORM" = android ] && EXT=apk; fi
 if [ -n "$JOB_ID" ]; then
   node "$ROOT/lib/history.mjs" patch "$JOB_ID" --artifact "app.$EXT" --simulator "$SIMULATOR" >/dev/null 2>&1 || true
@@ -711,9 +804,13 @@ if [ "$SKIPPED" = 0 ]; then
   # This run's build: a path of its own, so a failed build can't pick up another build's output.
   BUILT="$CACHE/$NAME-$PROFILE.$$.$EXT"
   echo "building $NAME for $PLATFORM ($PROFILE) on this Mac, log: $LOG"
-  # --non-interactive skips credential reuse menus when EAS already has certs/profiles.
-  # Only with --ref: eas aborts a dirty working copy under --non-interactive.
-  run_eas build --platform "$PLATFORM" --profile "$PROFILE" --local ${REF:+--non-interactive} --output "$BUILT"; STATUS=$?
+  if [ "$KIND" = xcode ]; then
+    run_xcode_build; STATUS=$?
+  else
+    # --non-interactive skips credential reuse menus when EAS already has certs/profiles.
+    # Only with --ref: eas aborts a dirty working copy under --non-interactive.
+    run_eas build --platform "$PLATFORM" --profile "$PROFILE" --local ${REF:+--non-interactive} --output "$BUILT"; STATUS=$?
+  fi
   if [ ! -f "$BUILT" ]; then
     echo "build failed (exit $STATUS); log: $LOG"; clean | grep -E "❌|error:|Error:|FAILURE" | head -8; explain; exit 1
   fi

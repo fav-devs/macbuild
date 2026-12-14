@@ -13,7 +13,7 @@ import webpush from 'web-push';
 import { diagnose } from '../lib/diagnose.mjs';
 import { failureLine, jobSucceeded, recoverArtifact } from '../lib/build-result.mjs';
 import { listDevices, pickDevice, preferredDeviceId, tryInstall } from '../lib/device.mjs';
-import { readProfiles } from '../lib/profile.mjs';
+import { profilesFor } from '../lib/profile.mjs';
 import { updateOptions } from '../lib/update.mjs';
 import { connectedDevices, revokeToken } from '../lib/remote-access.mjs';
 import { remoteApi } from '../lib/remote-api.mjs';
@@ -22,6 +22,7 @@ import { listAskChoices, parseAskChoice, startAsk } from '../lib/ask.mjs';
 import { SetupFlow } from '../lib/setup.mjs';
 import { DevServers, cleanLine as cleanDevLine } from '../lib/devserver.mjs';
 import { addMetroHook } from '../lib/metro-hook.mjs';
+import { parsePhaseTimes } from '../lib/phases.mjs';
 
 const run = promisify(execFile);
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -119,16 +120,18 @@ const clean = (text) => text.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').split('\n')
   .filter((line) => line && !/eas-cli@|To upgrade, run|npm install -g eas-cli|outdated version/.test(line));
 const logPath = (id) => join(dirOf(id), 'build.log');
 const logText = (id) => (existsSync(logPath(id)) ? readFileSync(logPath(id), 'utf8') : '');
-// The log carries [PHASE] prefixes but no times, so phases are stamped as they first appear while the build runs.
+// Prefer ISO stamps eas_pty writes on first sight of each [PHASE]; fall back to poll time for older logs.
 function trackPhases(id) {
   if (!existsSync(logPath(id))) return;
   const build = read(id);
   const text = readFileSync(logPath(id), 'latin1');
-  const seen = new Set((build.phases ?? []).map((phase) => phase.name));
-  const found = [...text.matchAll(/\[([A-Z][A-Z_]{3,})\]/g)].map((match) => match[1]);
-  if (SUBMIT_MARK.test(text)) found.push('SUBMIT');
-  const fresh = [...new Set(found)].filter((name) => !seen.has(name));
-  if (fresh.length) save({ ...build, phases: [...(build.phases ?? []), ...fresh.map((name) => ({ name, at: Date.now() }))] });
+  const previous = build.phases ?? [];
+  const phases = parsePhaseTimes(text, { now: Date.now(), submit: SUBMIT_MARK.test(text), previous });
+  if (
+    phases.length === previous.length
+    && phases.every((phase, index) => phase.name === previous[index].name && phase.at === previous[index].at)
+  ) return;
+  save({ ...build, phases });
 }
 function failure(text) {
   return failureLine(text);
@@ -242,7 +245,7 @@ async function commitInfo(repo, ref) {
   return { hash, short, subject, author, date: Number(time) * 1000, url: repoSlug ? `https://github.com/${repoSlug}/commit/${hash}` : '' };
 }
 function easProfiles(dir) {
-  try { return readProfiles(join(dir, 'eas.json')); } catch { return []; }
+  try { return profilesFor(dir); } catch { return []; }
 }
 async function enqueue({ project, profile, platform = 'ios', ref, label, submit, skipUnchanged, install, trigger, by, remote }) {
   const known = projects().find((candidate) => candidate.name === project);
