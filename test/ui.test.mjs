@@ -163,3 +163,24 @@ test('Settings device rows escape names and only offer revocation for authorized
   assert.match(scoped, /Expires Dec 10/);
   assert.equal(render([]), 'No connected devices');
 });
+
+test('a build starting or ending redraws the pages that only poll builds they already know about', async () => {
+  const code = source.slice(source.indexOf('const buildMarks ='), source.indexOf('\n', source.indexOf('setInterval(() => { if (!document.hidden) loadShell();')));
+  const run = async (page, section, after) => {
+    let routes = 0;
+    const answers = { '/api/projects': after, '/api/system': {} };
+    await runInNewContext(`${code.replace(/setInterval\(.*$/s, '')}\nloadShell()`, {
+      shell: { projects: [{ name: 'notes', lastBuild: { id: 'a', status: 'success' } }] },
+      fetch: async (path) => ({ json: async () => answers[path] }),
+      parseRoute: () => ({ page, section }), renderShell: () => {}, route: () => { routes += 1; },
+    });
+    return routes;
+  };
+  const started = [{ name: 'notes', lastBuild: { id: 'b', status: 'running' } }];
+  const same = [{ name: 'notes', lastBuild: { id: 'a', status: 'success' } }];
+  assert.equal(await run('projects', undefined, started), 1);
+  assert.equal(await run('project', 'overview', started), 1);
+  assert.equal(await run('projects', undefined, same), 0);
+  assert.equal(await run('new', undefined, started), 0);
+  assert.equal(await run('project', 'updates', started), 0);
+});

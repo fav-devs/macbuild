@@ -275,11 +275,17 @@ function mobileTop() {
   return `<div class="mtop"><a class="brand" href="#/"><span class="mark">${icon('cube')}</span>macbuild</a>
     ${current ? `<a class="pill" href="#/build/${esc(current.id)}"><span class="led busy"></span>Building ${esc(current.project)}</a>` : `<span class="pill"><span class="led idle"></span>${esc(machineName())}</span>`}</div>`;
 }
+// The Projects page and a project's own pages only poll while a build they already know about runs. This notices one
+// that starts afterwards, such as from a terminal or an agent.
+const buildMarks = (projects) => projects.map((project) => `${project.name}:${project.lastBuild?.id}:${project.lastBuild?.status}`).join();
+const showsBuilds = (where) => where.page === 'projects' || (where.page === 'project' && ['overview', 'builds'].includes(where.section));
 async function loadShell() {
   try {
     const [projects, system] = await Promise.all([fetch('/api/projects').then((res) => res.json()), fetch('/api/system').then((res) => res.json())]);
+    const changed = shell.projects.length > 0 && buildMarks(projects) !== buildMarks(shell.projects);
     shell.projects = projects; shell.system = system;
     renderShell(parseRoute());
+    if (changed && showsBuilds(parseRoute())) route();
   } catch {}
 }
 setInterval(() => { if (!document.hidden) loadShell(); }, 15000);
