@@ -27,6 +27,7 @@ Remote:  macbuild [build] PROJECT [--profile development] [--ref BRANCH] [--wait
          macbuild cancel ID | download ID --output FILE | doctor | mcp
 Dev:     macbuild dev [PROJECT] | dev stop PROJECT | dev log PROJECT [--follow] | dev key PROJECT r
          macbuild dev wait PROJECT | dev answer PROJECT yes   (the Mac's dev servers; see macbuild dev --help)
+Tools:   macbuild tools add APP [--profile preview] [--dry-run] | tools status APP   (phone tools in an Expo app)
 Source:  macbuild source [--ref BRANCH] | push --confirm-push
          Commit deliberately with git add <paths> && git commit, then push.
 
@@ -55,6 +56,8 @@ export function parseArgs(args) {
 }
 const emit = (value) => process.stdout.write(`${typeof value === 'string' ? value : JSON.stringify(value, null, 2)}\n`);
 export async function main(args = process.argv.slice(2)) {
+  // Edits an app's files on this machine: never goes to a remote Mac.
+  if (args[0] === 'tools') return (await import('../lib/tools.mjs')).toolsMain(args.slice(1));
   const linked = process.env.MACBUILD_SERVER_URL && !args.includes('--remote') ? null : folderLink();
   if (!args.length && linked) args = ['build'];
   const explicitLocal = args.includes('--local');

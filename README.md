@@ -46,6 +46,17 @@ macbuild mynative --install                   # its Debug build, on your iPhone
 
 When a build fails, macbuild says the likely cause and how to fix it. Every option and setting is in [builds and settings](docs/builds.md).
 
+### Builds that stop to ask
+
+Nobody is at a build's terminal. macbuild answers the questions it knows; for any other, `macbuild wait` exits 3 with the question and you reply into the running build, without starting over:
+
+```sh
+macbuild wait my-app                 # 3: needs an answer, or silent for 10 minutes
+macbuild answer my-app no            # or yes, some text, or a menu choice: answer my-app "Yes"
+```
+
+Unanswered for an hour, the build stops and says what it was asked (`MACBUILD_PROMPT_TIMEOUT`, `MACBUILD_STALL_SECONDS`, in seconds). Passwords and verification codes aren't passed through.
+
 ## Dev servers
 
 <img src="docs/dev-server.png" width="49%" alt="A project's dev server page: running on port 8081, the iOS bundle, Expo's terminal with its keys, a QR code for the phone"> <img src="docs/dev-server-terminal.png" width="49%" alt="A dev server started in a terminal, shown in full on the dashboard">
@@ -74,6 +85,18 @@ macbuild update myapp --channel production --ref main --message "Fix the login s
 ```
 
 More in [OTA updates](docs/ota.md).
+
+## Phone tools
+
+Put measuring tools into an Expo app's preview build (SDK 54 or later):
+
+```sh
+macbuild tools add my-app --dry-run   # what would change
+macbuild tools add my-app             # copy the tools in; commit the result
+macbuild tools status my-app
+```
+
+The build records React renders, late frames and memory, samples JavaScript and can run code, all over USB with the `phone` command (not part of macbuild). The tools go only into `eas.json` profiles with `"distribution": "internal"`, behind `PHONE_TOOLS=1`; other builds don't get them. They need a new native build, and run `add` again after updating macbuild.
 
 ## Dashboard
 

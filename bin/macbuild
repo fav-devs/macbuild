@@ -14,6 +14,8 @@
 #   --output PATH      where the build goes (default: your Desktop)
 #   macbuild update <project> --profile production --channel production --message "Fix" --ref main [--environment production] [--platform ios|android|all]
 # Other commands: macbuild list | add <name> <path> | scan | doctor | setup [--cli|--web|--status] | builds | log | show | wait | mcp | commit <name> [--push] | ask [id|project] [--codex]
+#   macbuild wait [id|project]   exits 3 when a build asks a question or goes silent; macbuild answer <id> yes|no
+#   macbuild tools add|status <name>   put the phone tools into an app's preview build (macbuild tools --help)
 #   macbuild dev [<name>|stop|log|key|send|answer|wait|status <name>]   Expo dev servers, run by the dashboard (macbuild dev --help)
 # Projects: ~/.config/macbuild/projects.conf (name|path). Settings: ~/.config/macbuild/env.
 # Build history (for agents): ~/.local/share/macbuild/builds/<id>/{meta.json,build.log}
@@ -334,6 +336,8 @@ case "${1:-}" in
   wait) shift; exec node "$ROOT/lib/wait.mjs" "$@";;
   mcp) exec node "$ROOT/lib/mcp.mjs";;
   dev) shift; exec node "$ROOT/lib/dev-cli.mjs" "$@";;
+  tools) shift; exec node "$ROOT/lib/tools.mjs" "$@";;
+  answer) shift; exec node "$ROOT/lib/answer.mjs" "$@";;
   commit) shift; commit_cmd "$@"; exit $?;;
   ask) shift; exec node "$ROOT/lib/ask.mjs" "$@";;
 esac
@@ -536,11 +540,16 @@ run_eas() {
   ( exec 3<>"$FIFO"; exec nice -n 15 /usr/bin/python3 "$ROOT/lib/eas_pty.py" "$@" <&3 >>"$LOG" 2>&1 ) &
   EAS_PID=$!
   # The log is cleaned once each time it grows, not once per prompt.
-  ( for i in "${!SPECS[@]}"; do SEEN[i]=0; done; last=""
+  # It also watches for a build that has stopped moving. A question not in SPECS is reported in $LOG.waiting, where
+  # `macbuild wait` sees it and `macbuild answer` replies; nobody can answer it any other way, so after an hour the
+  # build is stopped. Plain silence is only reported: a long compile is silent too.
+  rm -f "$LOG.waiting" "$LOG.answer"
+  ( for i in "${!SPECS[@]}"; do SEEN[i]=0; done; last=""; changed=$SECONDS; asked=0; checked=""; noted=0; longest=0; question=""
     while kill -0 "$EAS_PID" 2>/dev/null; do
       size=$(wc -c < "$LOG")
       if [ "$size" != "$last" ]; then
-        last=$size; clean > "$SNAP"; total=$(wc -c < "$SNAP")
+        last=$size; changed=$SECONDS; noted=0; asked=0; rm -f "$LOG.waiting"
+        clean > "$SNAP"; total=$(wc -c < "$SNAP")
         for i in "${!SPECS[@]}"; do
           spec="${SPECS[$i]}"; pattern="${spec%%|*}"; reply="${spec#*|}"
           if tail -c +$(( SEEN[i] + 1 )) "$SNAP" | tail -c 8000 | grep -q -F "$pattern"; then
@@ -549,12 +558,32 @@ run_eas() {
           fi
         done
       fi
+      quiet=$((SECONDS - changed))
+      if [ "$quiet" -gt "$longest" ]; then longest=$quiet; echo "$longest" > "$LOG.quiet"; fi
+      if [ -f "$LOG.answer" ]; then
+        cat "$LOG.answer" > "$FIFO"; rm -f "$LOG.answer" "$LOG.waiting"; asked=0; changed=$SECONDS
+      elif [ "$asked" = 0 ] && [ "$checked" != "$size" ] && [ "$quiet" -ge "${MACBUILD_QUESTION_SECONDS:-20}" ]; then
+        checked=$size; question=$(node "$ROOT/lib/prompt.mjs" "$LOG")
+        if [ -n "$question" ]; then
+          asked=$SECONDS; printf '%s\n' "$question" > "$LOG.waiting"
+          echo "macbuild: the build is waiting for an answer: $question"
+          echo "          reply with: macbuild answer ${JOB_ID:-$NAME} yes|no|enter|TEXT, or a menu choice's text"
+        fi
+      elif [ "$asked" != 0 ] && [ $((SECONDS - asked)) -ge "${MACBUILD_PROMPT_TIMEOUT:-3600}" ]; then
+        rm -f "$LOG.waiting"
+        printf '\nmacbuild: stopped: nobody answered: %s\n' "$question" | tee -a "$LOG"
+        kill "$EAS_PID" 2>/dev/null; break
+      elif [ "$asked" = 0 ] && [ "$noted" = 0 ] && [ "$quiet" -ge "${MACBUILD_STALL_SECONDS:-600}" ]; then
+        noted=1; echo "macbuild: no output for $((quiet / 60)) min. The build may be stuck; log: $LOG"
+      fi
       sleep 2
     done ) &
   WATCHER=$!
   wait "$EAS_PID"; status=$?
   kill "$WATCHER" 2>/dev/null; wait "$WATCHER" 2>/dev/null
   rm -f "$FIFO" "$SNAP"; EAS_PID=""; WATCHER=""; FIFO=""; SNAP=""
+  [ ! -f "$LOG.quiet" ] || echo "macbuild: longest quiet $(cat "$LOG.quiet")s" >> "$LOG"
+  rm -f "$LOG.quiet" "$LOG.waiting" "$LOG.answer"
   node "$ROOT/lib/phases.mjs" "$LOG" >> "$LOG" 2>/dev/null || true
   return $status
 }

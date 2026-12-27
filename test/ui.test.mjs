@@ -184,3 +184,31 @@ test('a build starting or ending redraws the pages that only poll builds they al
   assert.equal(await run('new', undefined, started), 0);
   assert.equal(await run('project', 'updates', started), 0);
 });
+
+test('a page seen before draws from what was kept, then redraws only if something changed', async () => {
+  const code = source.slice(source.indexOf('const seen = new Map();'), source.indexOf('async function post(path'))
+    + source.slice(source.indexOf('async function route('), source.indexOf('function hideTip()'));
+  let served = { n: 1 };
+  const drawn = [];
+  let hold = null;
+  const app = { dataset: {}, firstChild: null, innerHTML: '' };
+  const context = {
+    app, drawn, document: { activeElement: null, body: { classList: { toggle() {} } } }, AbortController,
+    routing: { token: 0, controller: new AbortController(), timers: [], cleanups: [], first: false, instant: false, used: new Map() },
+    fetch: async () => { const text = JSON.stringify(served); if (hold) await hold; return { ok: true, text: async () => text, json: async () => JSON.parse(text) }; },
+    setTimeout, clearTimeout, hideTip() {}, toast() {}, renderShell() {}, tick() {}, skeleton: () => '', parseRoute: () => ({ page: 'builds' }),
+  };
+  context.PAGES = { builds: async () => { drawn.push((await context.get('/api/builds')).n); } };
+  runInNewContext(`${code}\nglobalThis.get = get; globalThis.route = route;`, context);
+  const settle = () => new Promise((done) => { setTimeout(done, 20); });
+  await context.route(); await settle();
+  assert.deepEqual(drawn, [1]);
+  let release; hold = new Promise((done) => { release = done; });
+  served = { n: 2 };
+  await context.route(); // the Mac hasn't answered, and the page is already there
+  assert.deepEqual(drawn, [1, 1]);
+  hold = null; release(); await settle();
+  assert.deepEqual(drawn, [1, 1, 2]);
+  await context.route(); await settle();
+  assert.deepEqual(drawn, [1, 1, 2, 2]);
+});

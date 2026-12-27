@@ -767,7 +767,16 @@ const sizeOf = async (path) => {
 };
 let diskCache = null;
 async function disk(fresh = false) {
-  if (!fresh && diskCache && Date.now() - diskCache.at < 60000) return diskCache.data;
+  if (!fresh && diskCache) {
+    // du takes many seconds: answer with what was measured last and measure again behind it.
+    if (Date.now() - diskCache.at >= 60000) measureDisk().catch((error) => console.error('disk', error.message));
+    return diskCache.data;
+  }
+  return measureDisk();
+}
+let diskPending = null;
+const measureDisk = () => (diskPending ??= measure().finally(() => { diskPending = null; }));
+async function measure() {
   const items = diskItems();
   const sizes = await Promise.all(items.map((item) => sizeOf(item.path)));
   const exceptSize = await sizeOf(join(items[0].path, items[0].except));
@@ -791,9 +800,21 @@ async function cleanDisk(key) {
 // Read-only Expo data through the CLI, cached so a page view does not cost a round of network calls.
 const expoCache = new Map();
 const expoPending = new Map();
+// Each eas call is a whole Node process. A project page needs nine of them, so only a few run at a time: all at
+// once they can stall the Mac, more so during a build.
+const EAS_AT_ONCE = 3;
+let easRunning = 0;
+const easQueue = [];
 async function eas(dir, ...args) {
-  const { stdout } = await run('eas', args, { cwd: dir, timeout: 30000, maxBuffer: 1 << 24 });
-  return stdout;
+  if (easRunning >= EAS_AT_ONCE) await new Promise((go) => easQueue.push(go));
+  else easRunning += 1;
+  try {
+    const { stdout } = await run('eas', args, { cwd: dir, timeout: 30000, maxBuffer: 1 << 24 });
+    return stdout;
+  } finally {
+    const next = easQueue.shift(); // the slot passes straight on
+    if (next) next(); else easRunning -= 1;
+  }
 }
 const parsed = (text) => JSON.parse(text.slice(text.search(/[[{]/), Math.max(text.lastIndexOf(']'), text.lastIndexOf('}')) + 1));
 const easJson = async (dir, ...args) => parsed(await eas(dir, ...args, '--json', '--non-interactive'));
@@ -803,10 +824,15 @@ const envNames = async (dir, environment) => (await eas(dir, 'env:list', environ
 async function expo(project) {
   const cached = expoCache.get(project.name);
   if (cached && Date.now() - cached.at < 300000) return cached.data;
-  if (expoPending.has(project.name)) return expoPending.get(project.name);
-  const pending = loadExpo(project).finally(() => expoPending.delete(project.name));
-  expoPending.set(project.name, pending);
-  return pending;
+  let pending = expoPending.get(project.name);
+  if (!pending) {
+    pending = loadExpo(project).finally(() => expoPending.delete(project.name));
+    expoPending.set(project.name, pending);
+  }
+  // An old answer now beats a new one in several seconds: the new one is there for the next visit. ?refresh waits.
+  if (!cached) return pending;
+  pending.catch((error) => console.error('expo', project.name, error.message.split('\n')[0]));
+  return cached.data;
 }
 async function loadExpo(project) {
   const safe = (work) => work.catch((error) => { console.error('expo', project.name, error.message.split('\n')[0]); return null; });
@@ -1581,6 +1607,8 @@ createServer(async (req, res) => {
     if (!res.headersSent) json(res, 500, { error: 'server error' });
   }
 }).listen(PORT, '127.0.0.1', () => {
+  // Read every working copy once, one at a time, so the first page to ask doesn't wait for git on all of them.
+  (async () => { for (const project of projects()) await gitFacts(project.dir).catch(() => {}); })();
   console.log(`macbuild UI on 127.0.0.1:${PORT}`);
   recoverInterrupted().catch((error) => console.error('recover', error.message)).finally(() => { prune(); next(); });
   holdTailscale().catch((error) => console.error('tailscale', error.message));

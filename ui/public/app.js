@@ -140,14 +140,33 @@ function avatar(name, size = '') {
 
 // Server
 const shell = { projects: [], system: null };
-const routing = { token: 0, controller: new AbortController(), timers: [], cleanups: [], first: true };
+const routing = { token: 0, controller: new AbortController(), timers: [], cleanups: [], first: true, instant: false, used: new Map() };
+// The last answer for what pages are drawn from, so that going back to one draws at once. Logs and dev servers are
+// always read fresh.
+const seen = new Map();
+const keeps = (path) => /^\/api\/(builds|state(\?cached)?|setup|install-catalog|projects\/[^/?]+)$/.test(path);
 async function get(path) {
+  if (routing.instant && seen.has(path)) { routing.used.set(path, seen.get(path)); return JSON.parse(seen.get(path)); }
   const { signal } = routing.controller;
   const response = await fetch(path, { cache: 'no-store', signal });
   if (!response.ok) throw Object.assign(new Error(`Request failed: ${response.status}`), { status: response.status });
-  return response.json();
+  if (!keeps(path)) return response.json();
+  const text = await response.text();
+  seen.set(path, text);
+  return JSON.parse(text);
+}
+// Pages that only show things. Forms (new build, settings, setup) and a build's log are drawn from fresh data.
+const INSTANT = new Set(['builds', 'projects', 'pick', 'project', 'install']);
+// After drawing from what was kept: read it all again, and draw the page once more if anything changed.
+async function revalidate(used, token) {
+  try {
+    const changed = await Promise.all([...used].map(async ([path, old]) => { await get(path); return seen.get(path) !== old; }));
+    const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName ?? '');
+    if (token === routing.token && changed.some(Boolean) && !typing) await route({ again: true });
+  } catch {}
 }
 async function post(path, body) {
+  seen.clear();
   const response = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-macbuild': '1' }, body: JSON.stringify(body ?? {}) });
   return response.json().catch(() => ({}));
 }
@@ -2107,8 +2126,9 @@ const PAGES = {
   builds: buildsPage, build: (where) => buildPage(where.id), projects: projectsPage, install: installPage, pick: pickPage,
   project: projectPage, new: newBuildPage, insights: insightsPage, settings: settingsPage, setup: setupPage,
 };
-async function route() {
+async function route({ again = false } = {}) {
   routing.token += 1;
+  const { token } = routing;
   routing.controller.abort(); routing.controller = new AbortController();
   routing.timers.forEach(clearTimeout); routing.timers = [];
   routing.cleanups.splice(0).forEach((cleanup) => { try { cleanup(); } catch {} });
@@ -2126,12 +2146,22 @@ async function route() {
   app.dataset.page = where.page;
   document.body.classList.toggle('focus', where.page === 'setup');
   renderShell(where);
+  // A click has to show something at once: the page as it was last, or else its outline.
+  routing.instant = !again && INSTANT.has(where.page);
+  routing.used = new Map();
+  const before = app.firstChild;
+  const outline = again ? null : setTimeout(() => { if (token === routing.token && app.firstChild === before) app.innerHTML = `<div class="card rows">${skeleton(6)}</div>`; }, 120);
   try {
     await PAGES[where.page](where);
     tick();
+    routing.instant = false; // or revalidate would be handed the same old answers
+    if (token === routing.token && routing.used.size) revalidate(routing.used, token);
   } catch (error) {
     if (error.name === 'AbortError') return;
     if (error.status === 404) notFound(where.page === 'build' ? 'build' : 'project'); else offline();
+  } finally {
+    clearTimeout(outline);
+    if (token === routing.token) routing.instant = false;
   }
 }
 function hideTip() { tip.style.display = 'none'; }
