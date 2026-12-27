@@ -4,4 +4,4 @@
 // (<work dir>/ios/build) and Xcode keeps the cache inside it by default, and macbuild wipes the work directory
 // at the start of every --fast build, which threw the cache away each time.
 COMPILATION_CACHE_ENABLE_CACHING = YES
-COMPILATION_CACHE_CAS_PATH = $(HOME)/.cache/macbuild/xcode-cache
+COMPILATION_CACHE_CAS_PATH = $(MACBUILD_CAS_PATH:default=$(HOME)/.cache/macbuild/xcode-cache)

@@ -496,13 +496,20 @@ if [ "$UPDATE" = 1 ]; then
   export TMPDIR="$WORK"
 elif [ -n "$SUBMIT_ONLY" ]; then
   :
-elif [ "$FAST" = 1 ]; then
-  WORK="$CACHE/work-$NAME-$PLATFORM-$PROFILE"
-  rm -rf "$WORK"; mkdir -p "$WORK" || exit 1
-  export EAS_LOCAL_BUILD_WORKINGDIR="$WORK"
-  export XCODE_XCCONFIG_FILE="$ROOT/lib/fast.xcconfig"
 else
-  WORK=$(mktemp -d "${TMPDIR:-/tmp}/macbuild-work.XXXXXX") || exit 1
+  # MACBUILD_WORK_DIR (in the env file) puts build workspaces and the compilation cache on another drive.
+  WORK_ROOT="${MACBUILD_WORK_DIR:-}"
+  if [ -n "$WORK_ROOT" ] && ! mkdir -p "$WORK_ROOT" 2>/dev/null; then
+    echo "MACBUILD_WORK_DIR ($WORK_ROOT) is not available; building on the main disk" >> "$LOG"; WORK_ROOT=""
+  fi
+  if [ "$FAST" = 1 ]; then
+    WORK="${WORK_ROOT:-$CACHE}/work-$NAME-$PLATFORM-$PROFILE"
+    rm -rf "$WORK"; mkdir -p "$WORK" || exit 1
+    export XCODE_XCCONFIG_FILE="$ROOT/lib/fast.xcconfig"
+    [ -z "$WORK_ROOT" ] || export MACBUILD_CAS_PATH="$WORK_ROOT/xcode-cache"
+  else
+    WORK=$(mktemp -d "${WORK_ROOT:-${TMPDIR:-/tmp}}/macbuild-work.XXXXXX") || exit 1
+  fi
   export EAS_LOCAL_BUILD_WORKINGDIR="$WORK"
 fi
 export EAS_LOCAL_BUILD_SKIP_CLEANUP=1
@@ -512,6 +519,7 @@ SPECS=(
   '? Do you want to log in to your Apple account|y\n'
   '? Reuse this distribution certificate|y\n'
   '? Reuse this provisioning profile|y\n'
+  'Would you like to reuse the original profile|y\n'
   '? Generate a new Apple Provisioning Profile|y\n'
   '? All your registered devices are present in the Provisioning Profile|\n'
   '? Select devices for the ad hoc build|\n'

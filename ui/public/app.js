@@ -227,7 +227,7 @@ function parseRoute() {
     const section = ALIASES[match[2]] ?? match[2] ?? 'overview';
     return { page: 'project', name: match[1], section: SECTIONS[section] ? section : 'overview' };
   }
-  return { page: { '#/projects': 'projects', '#/new': 'pick', '#/insights': 'insights', '#/settings': 'settings', '#/setup': 'setup' }[hash] ?? 'builds' };
+  return { page: { '#/projects': 'projects', '#/install': 'install', '#/new': 'pick', '#/insights': 'insights', '#/settings': 'settings', '#/setup': 'setup' }[hash] ?? 'builds' };
 }
 function renderShell(where) {
   const on = (test) => (test ? ' class="on" aria-current="page"' : '');
@@ -238,6 +238,7 @@ function renderShell(where) {
     <nav class="nav" aria-label="Main">
       <a${on(top === 'builds')} href="#/">${icon('layers')}<span>Builds</span></a>
       <a${on(top === 'projects' && !projectName)} href="#/projects">${icon('apps')}<span>Projects</span></a>
+      <a${on(top === 'install')} href="#/install">${icon('download')}<span>Install</span></a>
       <a${on(top === 'insights')} href="#/insights">${icon('chart')}<span>Insights</span></a>
       <a${on(top === 'settings')} href="#/settings">${icon('gear')}<span>Settings</span></a>
     </nav>
@@ -253,7 +254,7 @@ function renderShell(where) {
     }).join('')}</nav>` : ''}
     <div class="nav-spacer"></div>
     ${machineCard()}`;
-  tabs.innerHTML = [['builds', '#/', 'layers', 'Builds'], ['projects', '#/projects', 'apps', 'Projects'], ['insights', '#/insights', 'chart', 'Insights'], ['settings', '#/settings', 'gear', 'Settings']]
+  tabs.innerHTML = [['builds', '#/', 'layers', 'Builds'], ['projects', '#/projects', 'apps', 'Projects'], ['install', '#/install', 'download', 'Install'], ['insights', '#/insights', 'chart', 'Insights'], ['settings', '#/settings', 'gear', 'Settings']]
     .map(([key, href, ic, label]) => `<a${on(top === key)} href="${href}">${icon(ic)}${label}</a>`).join('');
 }
 function machineCard() {
@@ -706,6 +707,19 @@ function renderPhases(box, build, groups) {
     }
     if ((state === 'failed' || state === 'running') && !node.dataset.opened) { node.open = true; node.dataset.opened = '1'; pre.scrollTop = pre.scrollHeight; }
   });
+}
+
+async function installPage() {
+  const heading = `${mobileTop()}${header('Install apps', 'On your iPhone, tap Install beside an app and confirm the iOS prompt.')}`;
+  app.innerHTML = `${heading}<div class="card rows">${skeleton(4)}</div>`;
+  const { apps } = await get('/api/install-catalog');
+  app.innerHTML = `${heading}<div class="card rows">${apps.map((build) => {
+    const { name, version, number } = build.app;
+    const profile = build.profile === 'development' ? 'Development' : build.profile === 'preview' ? 'Preview' : build.profile;
+    return `<div class="row">${avatar(build.project || name, 'lg')}<div class="main">
+      <span class="title">${esc(name)}</span><span class="meta">${profile ? `<span class="trunc">${esc(profile)}</span><span class="sep"></span>` : ''}<span>${esc(version)}${number ? ` (${esc(number)})` : ''}</span></span>
+      </div><a class="btn primary install-app" href="${esc(installUrl(build))}" aria-label="${esc(['Install', name, profile].filter(Boolean).join(' '))}">${icon('download')}Install</a></div>`;
+  }).join('') || empty('phone', 'No iPhone builds available')}</div>`;
 }
 
 async function projectsPage() {
@@ -2090,7 +2104,7 @@ async function togglePush(on, note) {
 
 // Router
 const PAGES = {
-  builds: buildsPage, build: (where) => buildPage(where.id), projects: projectsPage, pick: pickPage,
+  builds: buildsPage, build: (where) => buildPage(where.id), projects: projectsPage, install: installPage, pick: pickPage,
   project: projectPage, new: newBuildPage, insights: insightsPage, settings: settingsPage, setup: setupPage,
 };
 async function route() {

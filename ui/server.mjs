@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { copyFileSync, createReadStream, existsSync, statfsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { cpus, homedir, hostname, loadavg, tmpdir, totalmem, uptime } from 'node:os';
-import { dirname, extname, join, relative, resolve, sep } from 'node:path';
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { gzipSync } from 'node:zlib';
@@ -40,6 +40,7 @@ const KEEP_IPAS = 10;
 const KEEP_BUILDS = 200;
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.svg': 'image/svg+xml', '.css': 'text/css', '.png': 'image/png', '.webmanifest': 'application/manifest+json' };
 const CONFIG = process.env.MACBUILD_CONFIG ?? join(homedir(), '.config/macbuild/ui.json');
+const INSTALL_CATALOG = process.env.MACBUILD_INSTALL_CATALOG ?? join(homedir(), '.config/macbuild/install-catalog.json');
 const SUBMIT_MARK = /Scheduling (iOS|Android) submission|Submitting your app/;
 const ACTIVE = ['queued', 'running', 'cancelling'];
 
@@ -70,6 +71,35 @@ const isActive = (build) => ACTIVE.includes(build.status);
 const platformOf = (build) => build.platform ?? 'ios';
 // Each build's file: app.ipa, app.tar.gz (iOS simulator), app.apk or app.aab. Builds from before Android were all IPAs.
 const artifactOf = (build) => join(dirOf(build.id), build.artifact ?? 'app.ipa');
+const isIpa = (path) => statSync(path, { throwIfNoEntry: false })?.isFile();
+const hasCurrentSigning = (build) => Date.parse(build.signing?.expires) > Date.now();
+const hasAppInfo = (build) => [build?.app?.id, build?.app?.name, build?.app?.version].every((value) => typeof value === 'string' && value.length);
+function savedIpas() {
+  let entries;
+  try { entries = JSON.parse(readFileSync(INSTALL_CATALOG, 'utf8')); } catch (error) {
+    if (error.code !== 'ENOENT') console.error('install catalog', error.message);
+    return [];
+  }
+  if (!Array.isArray(entries)) return [];
+  return entries.filter((entry) => entry && typeof entry.id === 'string' && /^local-[0-9a-z-]+$/.test(entry.id)
+    && typeof entry.path === 'string' && isAbsolute(entry.path) && extname(entry.path) === '.ipa'
+    && hasAppInfo(entry) && hasCurrentSigning(entry) && isIpa(entry.path));
+}
+function installCatalog() {
+  const builds = reloadBuilds().filter((build) => platformOf(build) === 'ios' && build.installable && !isActive(build)
+    && !remoteJob(build) && !build.simulator && !build.expired && build.distribution !== 'store'
+    && (build.artifact ?? 'app.ipa') === 'app.ipa' && hasAppInfo(build) && hasCurrentSigning(build)
+    && isIpa(artifactOf(build)));
+  const latest = new Map();
+  for (const build of [...builds, ...savedIpas()].sort((a, b) => b.createdAt - a.createdAt)) {
+    const key = JSON.stringify([build.app.id, build.profile]);
+    if (!latest.has(key)) {
+      const { id, project, profile, app: { name, version, number } } = build;
+      latest.set(key, { id, project, profile, app: { name, version, number } });
+    }
+  }
+  return [...latest.values()].sort((a, b) => a.app.name.localeCompare(b.app.name) || String(a.profile).localeCompare(String(b.profile)));
+}
 const DOWNLOAD_TYPES = { 'app.apk': 'application/vnd.android.package-archive', 'app.tar.gz': 'application/gzip' };
 const submits = (build) => build.action === 'submit' || build.action === 'testflight';
 const remoteJob = (build) => build.submissionOnly || build.action === 'update';
@@ -1164,7 +1194,7 @@ const manifest = (build, url) => `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>items</key><array><dict>
 <key>assets</key><array><dict><key>kind</key><string>software-package</string><key>url</key><string>${xml(url)}</string></dict></array>
-<key>metadata</key><dict><key>bundle-identifier</key><string>${xml(build.app.id)}</string><key>bundle-version</key><string>${xml(build.app.version)}</string><key>kind</key><string>software</string><key>title</key><string>${xml(build.app.name)}</string></dict>
+<key>metadata</key><dict><key>bundle-identifier</key><string>${xml(build.app.id)}</string><key>bundle-version</key><string>${xml(build.app.number ?? build.app.version)}</string><key>kind</key><string>software</string><key>title</key><string>${xml(build.app.name)}</string></dict>
 </dict></array></dict></plist>`;
 async function body(req, limit = 4096) {
   let text = '';
@@ -1380,6 +1410,7 @@ async function api(req, res, url) {
   }
   // The build list alone, for the page that polls it: /api/state also runs git in every project.
   if (url.pathname === '/api/builds' && req.method === 'GET') return json(res, 200, { builds: reloadBuilds().slice(0, 200).map(withEstimate) });
+  if (url.pathname === '/api/install-catalog' && req.method === 'GET') return json(res, 200, { apps: installCatalog() });
   // Project names, icons and latest builds, without git: the sidebar asks for this on every page.
   if (url.pathname === '/api/projects' && req.method === 'GET') {
     const builds = allBuilds();
@@ -1499,20 +1530,26 @@ async function api(req, res, url) {
   return json(res, 404, { error: 'not found' });
 }
 function ota(req, res, url) {
-  const [, , id, file] = url.pathname.split('/');
-  if (!id || !validId(id)) { res.writeHead(404); return res.end(); }
-  const build = read(id);
-  const ipa = artifactOf(build);
-  if ((build.artifact ?? 'app.ipa') !== 'app.ipa' || !existsSync(ipa) || !build.installable) { res.writeHead(404); return res.end(); }
+  const match = url.pathname.match(/^\/ota\/([0-9a-z-]+)\/(manifest\.plist|app\.ipa)$/);
+  if (!match) { res.writeHead(404); return res.end(); }
+  if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405, { allow: 'GET, HEAD' }); return res.end(); }
+  const [, id, file] = match;
+  const saved = id.startsWith('local-');
+  const build = saved ? savedIpas().find((entry) => entry.id === id) : validId(id) && read(id);
+  if (!build || (!saved && ((build.artifact ?? 'app.ipa') !== 'app.ipa' || !build.installable))) { res.writeHead(404); return res.end(); }
+  const ipa = saved ? build.path : artifactOf(build);
+  const stat = statSync(ipa, { throwIfNoEntry: false });
+  if (!stat?.isFile()) { res.writeHead(404); return res.end(); }
   if (file === 'manifest.plist') {
-    res.writeHead(200, { 'content-type': 'text/xml' });
+    res.writeHead(200, { 'content-type': 'text/xml', 'cache-control': 'no-store' });
     return res.end(manifest(build, `${origin(req)}/ota/${id}/app.ipa`));
   }
-  if (file === 'app.ipa') {
-    res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': statSync(ipa).size });
-    return createReadStream(ipa).pipe(res);
-  }
-  res.writeHead(404); res.end();
+  res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': stat.size });
+  if (req.method === 'HEAD') return res.end();
+  const stream = createReadStream(ipa);
+  stream.on('error', () => res.destroy());
+  res.on('close', () => stream.destroy());
+  return stream.pipe(res);
 }
 // xterm.js for the dev server's terminal, from the dashboard's own dependencies: no CDN, so it works offline too.
 const VENDOR = { '/vendor/xterm.js': '@xterm/xterm/lib/xterm.js', '/vendor/xterm.css': '@xterm/xterm/css/xterm.css', '/vendor/addon-fit.js': '@xterm/addon-fit/lib/addon-fit.js' };
